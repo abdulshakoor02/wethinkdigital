@@ -9,6 +9,169 @@ import type { BlogCategory, BlogPost, PostSummary } from '@/types/blog';
  */
 export const blogPosts: BlogPost[] = [
   {
+    id: '30',
+    slug: 'agent-context-compaction',
+    title: 'Compaction Is a Lossy Write: What an Agent Forgets When It Summarises Itself',
+    excerpt:
+      'Every long-running agent eventually has to throw away its own history to keep running, and the summary that replaces it is a generation, not a compression. Prohibitions, exact error strings, dead ends and half-finished writes are the first things to disappear, which is why the safest design keeps the record outside the window and treats the summary as a rendering of it.',
+    content: `<p>An agent works a task for two hours. It reads a schema, runs a migration against a staging database, hits a foreign-key violation, works around it, writes the handler, runs the tests, and then the context window fills. The runtime summarises the transcript, the run continues, and twenty minutes later the agent drops and recreates the column it was told never to touch. The task description said, in the third line, not to touch that column. The summary said the migration was complete.</p>
+
+<p>Nothing in that sequence is a model failure in the sense people usually mean. The model reasoned correctly over the context it was given. The context was wrong because the system had edited it, and the edit removed a prohibition while keeping an accomplishment — which is exactly what a summary does when it is asked to be brief about a transcript in which nothing happened to the forbidden column.</p>
+
+<p>This is the least glamorous and most consequential part of running agents for hours. Compaction is not a memory feature bolted onto a chat product. It is a write to the only state the model trusts, performed under a budget, by the same model that is being supervised, with no undo. Treat it as an engineering operation with a schema, an invariant and a verification step, and most of the failure modes below stop being mysterious.</p>
+
+<h2>Context is a working set, not storage</h2>
+
+<p>The window is not a database that fills up once. It is re-read on every turn, and the model has no privileged access to anything that was removed from it. Whatever the prompt asserts is true as far as the run is concerned: if the prompt says a constraint was already honoured, it was; if the prompt no longer contains the constraint, it does not exist.</p>
+
+<p>That gives compaction two motives that pull in the same direction but are not the same problem. The first is the hard limit: a run that exceeds the window stops, and a stopped run that has already performed side effects is a workflow problem rather than a token problem. The second is quality. Long contexts degrade before they overflow — recall of a specific detail in the middle of a large window is worse than recall of the same detail in a small one, and the degradation is not announced by a warning. Both motives say: keep the window small. Neither says which tokens are safe to delete, and that is the decision compaction forces early.</p>
+
+<p>The useful mental model is a working set with an eviction policy, where the evicted pages cannot be re-read from disk. Everything else follows from choosing an eviction policy whose mistakes are recoverable.</p>
+
+<h2>Three operations people call summarising</h2>
+
+<p>Teams say \"we compact\" about three mechanisms with different costs and different ways of losing information. Distinguishing them is the first useful design act, because they need different safety rules.</p>
+
+<table>
+  <thead>
+    <tr><th>Operation</th><th>What it does</th><th>What it loses</th><th>When it is safe</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Eviction</td><td>Replaces old tool results with a placeholder, keeps the call record</td><td>The payload — file contents, query output, search hits</td><td>When the result is re-fetchable by an idempotent call</td></tr>
+    <tr><td>Substitution</td><td>Replaces the transcript with a generated summary</td><td>Structure, exact strings, negatives, hedging</td><td>Rarely, and only with a record kept elsewhere</td></tr>
+    <tr><td>Externalisation</td><td>Moves state to a file or row the agent can read on demand</td><td>Nothing, if the agent knows to read it</td><td>Whenever the medium survives the run</td></tr>
+  </tbody>
+</table>
+
+<p>Eviction is the cheapest and the safest, because a re-callable tool is a cache. Clearing a file read costs one round trip to restore. Clearing a <code>POST</code> that created a record costs nothing to restore only if you kept the record's id, and costs a duplicate if you did not — the same asymmetry that makes retries dangerous in <a href=\"/blog/durable-agent-workflows-retries-compensation\">durable workflows</a>. The rule that falls out: evict reads freely, evict writes never, and when in doubt keep the identifier and drop the body.</p>
+
+<p>Substitution is the operation everyone reaches for and the one that breaks runs, because it is the only one that rewrites meaning rather than removing bulk. Externalisation is the one to build first, and the one most teams build last.</p>
+
+<h2>What a summary cannot carry</h2>
+
+<p>A summary preserves narrative and discards the properties that make technical state usable. Five categories go missing reliably enough that they should be treated as known losses rather than risks.</p>
+
+<ul>
+  <li><strong>Exact strings.</strong> An error message, a header name, a column type, a commit sha, a version pin, a path. A paraphrase cannot be grepped, cannot be passed to another tool, and cannot be compared against the next failure. \"The endpoint was rate limited\" loses <code>429</code> and <code>Retry-After: 30</code>, and the retry policy that read that header no longer has an input.</li>
+  <li><strong>Prohibitions.</strong> Constraints describe a space in which nothing happens, and nothing is precisely what a summary is trained by brevity to omit. A list of six things the agent must not do survives into a summary as a sentence about the task being complete.</li>
+  <li><strong>Negative results.</strong> The approach that failed, and why. Summaries keep the plan and drop the dead ends, so the next phase re-derives the same failure from scratch — the same wasted spend, sometimes with a duplicate side effect.</li>
+  <li><strong>Unresolved state.</strong> Which migration step ran, which write is half-applied, which question is waiting on the user. This is the category where information loss becomes a correctness bug rather than an efficiency loss.</li>
+  <li><strong>Confidence.</strong> \"Verified in staging\", \"inferred from the docs\" and \"assumed\" arrive in a summary as three identical declarative sentences. Downstream reasoning cannot distinguish them, so an inference becomes a fact after compaction.</li>
+</ul>
+
+<p>The pattern behind all five: a transcript is evidence, and a summary is testimony. Testimony is shorter, more coherent, and less reliable, and the reader has no way to check it against the evidence because the evidence was the thing you deleted.</p>
+
+<h2>The summariser has the same failure modes as the agent</h2>
+
+<p>The summariser is usually the same model, given the same long input and a prompt that says be brief. Brevity pressure is a strong prior, and it acts on exactly the parts you needed: hedges get deleted because they are qualifications, units get dropped because they are detail, and connective tissue gets invented because a summary that reads well is rewarded. A summary is a generation, not a compression. It can contain assertions that were never in the input, and it can contain them in the same flat tone as the observations.</p>
+
+<p>Two consequences follow, and both are cheap to design around once they are accepted. First, the summary should never be the only copy of anything you would be unwilling to lose. Second, the summary should be generated from a structured record where possible, not from the raw transcript, because a record is small enough that brevity has nothing to destroy.</p>
+
+<h2>Compaction generations drift</h2>
+
+<p>The failure compounds because a long run compacts more than once. The second summary is generated from the first summary plus recent turns, not from the original transcript. Each generation loses a little detail, paraphrases a little further from the source, and smooths over one more contradiction. After three cycles the surviving text is a legend about the run: a coherent account of what the agent believes it did, with the specific facts that would allow anyone to check it gone.</p>
+
+<p>Nothing in the loop re-anchors the record, because the anchor was the original transcript. This is why the fix is architectural rather than prompt-level. If the authoritative state lives in an append-only log — the same log your traces write to — then compaction becomes a rendering of that state into a prompt. Re-rendering is idempotent. Summarising a summary is not. The difference between those two designs is the difference between a run that can be resumed after a crash and a run that can only be continued by whoever happens to still be holding the thread.</p>
+
+<h2>Cut at task boundaries, never inside a tool pair</h2>
+
+<p>There is a mechanical constraint that a naive compactor violates immediately. Modern tool-use APIs require pairing: an assistant message containing a call must be followed by a matching result, usually keyed by id. A compactor that truncates messages by token count will eventually cut between a call and its result. The prompt is then malformed, and the two ways that plays out are both bad — the provider rejects the request, or the model sees its own call with no answer and calls it again, re-running a side effect it already performed.</p>
+
+<p>Compaction therefore belongs at phase boundaries: after exploration and before planning, after planning and before execution, after a subtask is verified and before the next one starts. At those points the working set is cold, the last tool pair is complete, and the state you need to preserve is exactly the state your checkpoint already holds. A threshold-only trigger has the opposite property: it fires at ninety-five percent of the window, which is mid-execution, with the hottest working set of the whole run and the least headroom to recover if the summary is bad.</p>
+
+<p>Triggers are cheap, so use more than one. Token thresholds bound the hard limit; phase transitions improve quality. A run that compacts at a clean boundary with sixty percent headroom left can afford to keep the verbatim tail that a run compacting at ninety-five percent must drop to survive.</p>
+
+<h2>The checkpoint is a record; the summary is a hint</h2>
+
+<p>A durable agent needs a state object that could be handed to a different process — or a different model — and resumed. Prose is the wrong container for it, because prose is what a summariser is allowed to rewrite. A typed record, rendered into the prompt with a fixed template, is stable across compactions and verifiable in code.</p>
+
+<pre><code>interface RunState {
+  goal: string;                    // one sentence, the user's words where possible
+  constraints: readonly string[];  // verbatim, never summarised, never reordered
+  steps: ReadonlyArray&lt;{
+    id: string;
+    intent: string;
+    status: 'open' | 'done' | 'failed';
+    evidence?: string;             // commit sha, record id, test name
+  }&gt;;
+  failures: ReadonlyArray&lt;{ attempt: string; error: string }&gt;; // exact text
+  artifacts: ReadonlyArray&lt;{ kind: 'file' | 'commit' | 'record'; ref: string }&gt;;
+  next: string;                    // the single action the run will take next
+}</code></pre>
+
+<p>The division of labour matters. Code fills the mechanical fields: statuses from tool results, artifact ids from return values, error text copied byte for byte. The model writes only the fields that need judgement — the intent of a step, the reason an approach failed, what remains. Asking a model to be a database is how you get a summary that says the migration succeeded when one of four statements committed; asking it to explain why something failed is what it is good at.</p>
+
+<p>Prompt assembly then becomes deterministic: system instructions and pinned constraints first, the rendered state next, a verbatim tail last, then the new turn. Stable content at the front is also what makes <a href=\"/blog/llm-cost-optimization-strategies\">caching</a> work, since a prefix cache survives only while the prefix is byte-identical. Rendering the same state twice produces the same prompt twice, which is the property that makes both caching and reproducibility possible.</p>
+
+<p>Keep a small verbatim tail regardless of the summary: the last one or two tool results, the current file diff, and the most recent user message unresummarised. Those are the tokens the next action depends on, and they are small. The error is not keeping too few tokens in the window; it is keeping the wrong ones — a wordy summary of turn twelve and none of the diff from turn ninety.</p>
+
+<h2>Measure the prompt, not the usage envelope</h2>
+
+<p>Compaction fires on a number, and the number is often wrong. Vendor usage objects are built for billing: they include cached reads, cache writes, output tokens and, with server-side tools, tokens consumed by internal calls the model made on your behalf. Summing those fields produces a figure that can be several times your actual context length. Compaction triggered on that figure throws away history you did not need to lose, and the symptom is an agent that suddenly forgets a constraint at forty thousand tokens because the runtime believed it was at three hundred thousand.</p>
+
+<p>The number to trust is the size of the prompt you are about to send, measured by your own tokeniser or approximated well enough to set a threshold with margin. Track it per turn, and record both sides of every compaction with the run trace: tokens before, tokens after, what was removed by category, and what the run did next. Without those pairs you cannot tell an efficient compactor from one that is quietly deleting the run's memory, and the difference only shows up as a task that fails for no visible reason.</p>
+
+<h2>Cache economics make small compactions expensive</h2>
+
+<p>Prompt caching rewards a stable prefix and punishes edits in the middle, because a cache hit requires the prefix to match exactly. Compaction is an edit in the middle by definition: everything after the point of removal must be rewritten, and the next request pays cache-write price for the whole new prefix before reads get cheap again.</p>
+
+<p>So a compaction that frees two thousand tokens can cost more than two thousand tokens of cache reads across the remaining turns of the run — you traded a stream of cheap reads for one expensive write and a shorter stream of cheap reads. Two rules follow. Compact rarely and deeply: when the operation fires, free enough tokens that the write amortises, and skip it entirely if the reclaimable amount is below a threshold you set deliberately. And put the volatile material last, so the stable prefix you paid to cache survives as long as possible.</p>
+
+<p>The counterintuitive case is the agent that compacts every turn: it invalidates its own cache on every request and pays the write price repeatedly, while producing summaries so incremental that each one loses detail without buying meaningful headroom.</p>
+
+<h2>Verify the compacted context before you spend on it</h2>
+
+<p>A compaction should be treated like a migration: it either preserves an invariant or it does not run. The invariant is checkable in code, before the next model call.</p>
+
+<pre><code>function assertCompacted(prompt: string, state: RunState, lastUser: string): void {
+  for (const constraint of state.constraints) {
+    if (!prompt.includes(constraint)) {
+      throw new CompactionLostConstraint(constraint);
+    }
+  }
+  if (!prompt.includes(lastUser)) throw new CompactionLostInstruction();
+  if (!prompt.includes(state.next)) throw new CompactionLostPosition();
+
+  // tool_use / tool_result pairing must survive: no assistant call without a result
+  assertPairing(promptMessages);
+}</code></pre>
+
+<p>Three assertions carry most of the value: every pinned constraint appears verbatim, the most recent user message appears unmodified, and the state says what the run is doing next. A fourth belongs in the message layer — pairing — because it is the failure that produces a provider error at the worst possible moment.</p>
+
+<p>There is also a behavioural check worth its cost. After compaction, ask the model to restate the constraints and the current step in one short call, and compare against the record. If it cannot, the prompt is wrong, not the model. This costs a fraction of a turn and catches the exact class of bug that produced the migration in the opening paragraph, where the summary was fluent, plausible and missing a prohibition.</p>
+
+<p>The third instrument is an evaluation set: tasks long enough to force two or more compactions, with assertions on the final state of the work rather than the final prose. Run the same tasks with compaction enabled and disabled, and the difference in pass rate is the price of your summary. This is the same discipline as <a href=\"/blog/llm-eval-gates-in-ci\">eval gates in CI</a>, applied to the runtime rather than the model: the question is not whether the summary reads well, it is whether the run still finishes correctly after three generations of it.</p>
+
+<h2>What stays in the window permanently</h2>
+
+<p>The set of tokens that must never be evicted is small and stable across domains: the constraints, the output contract, the current step and its evidence, the last error verbatim, and the diff or payload about to be submitted. Everything else is either re-fetchable or reconstructable from the record, which is the test to apply when deciding.</p>
+
+<p>There is a structural alternative worth naming, because it avoids compaction instead of surviving it. Run exploration in a subagent whose transcript is discarded on return, and pass back a typed result. The parent never holds the forty thousand tokens of file reads, so it never has to decide what to forget. This is compaction done correctly by construction: the information that crosses the boundary is chosen deliberately, and the bulk never enters the window at all. The same reasoning applies to pulling large tool output through a programmatic filter rather than into the conversation.</p>
+
+<p>None of this is exotic. It is the ordinary discipline of any system that must forget something and continue: an append-only record, an eviction policy with a stated invariant, a verification step, and a measurement that distinguishes a cheap memory from a lost one. The teams that run agents for hours without incidents are rarely the ones with the largest context window. They are the ones whose agent can answer, at any turn, what it is doing, what it was told not to do, and where the evidence for both lives.</p>
+
+<p>If you are running long-horizon agents and cannot say which tokens survive a compaction, <a href=\"/contact\">tell us what your runs look like</a> — this is routine work in our <a href=\"/services/ai-engineering\">AI engineering practice</a>, and it reads best next to <a href=\"/blog/agent-step-budgets\">step budgets</a>, <a href=\"/blog/tracing-agent-runs\">run traces</a> and <a href=\"/blog/durable-agent-workflows-retries-compensation\">durable workflow compensation</a>. It is also the constraint behind <a href=\"/products/agents\">our own agent platform</a>: an agent that cannot resume from a record cannot be trusted with a second hour of work.</p>`,
+    date: '2026-12-03',
+    author: 'WeThinkDigital Engineering',
+    readTime: '16 min read',
+    category: 'AI Engineering',
+    tags: ['agent systems', 'context engineering', 'LLM infrastructure', 'compaction', 'reliability'],
+    metaTitle: 'Agent Context Compaction: The Facts a Summary Loses',
+    metaDescription:
+      'Why compacted agent context loses prohibitions, exact errors and half-finished writes: eviction vs substitution, summary drift across generations, tool-pair safety, cache costs and the assertions that catch a bad compaction.',
+    keywords: [
+      'agent context compaction',
+      'LLM context window management',
+      'summarising agent history',
+      'context rot long context',
+      'tool result clearing',
+      'prompt caching invalidation',
+      'agent checkpoint state',
+      'lossy summarisation LLM',
+    ],
+  },
+
+  {
     id: '29',
     slug: 'streaming-llm-responses',
     title: 'Streaming Is a Transport Decision: Buffers, Partial Frames and the Tokens You Paid For',

@@ -1,5 +1,11 @@
 [
   {
+    "id": "30",
+    "slug": "agent-context-compaction",
+    "title": "Compaction Is a Lossy Write: What an Agent Forgets When It Summarises Itself",
+    "date": "2026-12-03"
+  },
+  {
     "id": "29",
     "slug": "streaming-llm-responses",
     "title": "Streaming Is a Transport Decision: Buffers, Partial Frames and the Tokens You Paid For",
