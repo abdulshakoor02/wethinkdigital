@@ -1,5 +1,11 @@
 [
   {
+    "id": "31",
+    "slug": "reranking-candidate-pool-latency",
+    "title": "Reranking Buys Recall at the Cut: The Second Model in Your Retrieval Path",
+    "date": "2026-12-07"
+  },
+  {
     "id": "30",
     "slug": "agent-context-compaction",
     "title": "Compaction Is a Lossy Write: What an Agent Forgets When It Summarises Itself",

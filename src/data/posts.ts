@@ -9,6 +9,209 @@ import type { BlogCategory, BlogPost, PostSummary } from '@/types/blog';
  */
 export const blogPosts: BlogPost[] = [
   {
+    id: '31',
+    slug: 'reranking-candidate-pool-latency',
+    title: 'Reranking Buys Recall at the Cut: The Second Model in Your Retrieval Path',
+    excerpt:
+      'A reranker cannot score a passage the first stage never retrieved, and it charges latency and money for every candidate it reads. Sizing the pool, truncation at the model window, per-query score scales, and the degraded path you answer from when the second model is slow are the four decisions that determine whether it helps.',
+    content: `<p>The reranker goes in, the answers get better, and six weeks later the assistant feels slower than it did before. The bill has a line item nobody forecast. And one class of question — "what does error X mean" — has got quietly worse. Nothing was misconfigured. A second model was placed in the request path, and like every model it has a cost per token, a window it truncates to without saying so, a score scale that means nothing across queries, and a failure mode that returns nothing useful unless you designed the one you want.</p>
+
+<p>Reranking is one of the few additions to a retrieval pipeline that reliably earns its place. It is also one of the easiest to mis-size, because the two numbers that matter — how many candidates you score and how many you keep — are set in different parts of the codebase by people optimising different things. One team tunes the vector query for recall. Another tunes the prompt for cost. The reranker sits between them, paying for the first decision and hiding the consequences of the second.</p>
+
+<p>This is about the mechanics of that position: what a cross-encoder actually computes, why the pool and not the model sets the ceiling, what truncation does to a chunk that is slightly too long, why a relevance score is not a probability, and what your system should answer when the second model does not come back in time.</p>
+
+<h2>A reranker is a scored join</h2>
+
+<p>The first stage in most retrieval systems is a bi-encoder: documents are embedded once, offline, into vectors stored in an index; the query is embedded at request time; approximate nearest-neighbour search returns the closest vectors. The expensive work happens before the user arrives, which is why the query is fast and why the ordering is only as good as the compression of a whole passage into one vector.</p>
+
+<p>A cross-encoder does something structurally different. It takes the query and one passage, concatenates them, and runs a single transformer forward pass over the pair, producing a relevance score. Nothing can be precomputed, because the input does not exist until the query does. Scoring a hundred candidates means a hundred forward passes, each of which carries the full attention cost of the query plus the passage. There is no index to consult and no shortcut: the cost of the stage is linear in the number of candidates, and the latency is whatever that many passes take on the hardware you gave it, plus the queue in front of it.</p>
+
+<p>Two consequences follow, and most of the decisions below are corollaries. First, <strong>the candidate count is a budget line you choose per query</strong>, not a property of the model. Second, <strong>the reranker only ever sees text</strong> — the slice of the passage that fits in its input window, after tokenisation, with whatever the tokeniser does to your tables and code. Quality is a function of what it is given, and giving it the wrong text is indistinguishable, at the score level, from giving it an irrelevant document.</p>
+
+<h2>The pool is the ceiling</h2>
+
+<p>Recall at the cut is bounded by recall in the pool. If the passage that answers the question is not among the N candidates handed to the reranker, no ordering of those N can put it in front of the generator. Every reranker therefore has a hard ceiling, and that ceiling was set upstream by chunking, the embedding model, the query, and the fusion of whatever retrieval legs you run.</p>
+
+<p>This is obvious stated plainly and routinely ignored in practice. The usual sequence is: add reranking, measure end-to-end answer quality, see it improve, attribute the improvement to the model. But the pool usually changed in the same release — a different chunk size, an extra retrieval leg, a larger over-fetch. The reranker gets credit for a recall fix and is then trusted to cover recall problems it cannot touch.</p>
+
+<p>The measurement that separates the two is cheap and worth doing before you buy anything. Take a few hundred real queries, mark the passage that actually answers each one, and record where that passage appears in the first-stage ordering — or whether it appears at all.</p>
+
+<ul>
+  <li><strong>It is usually in the top three.</strong> Reranking is polishing. It may still be worth it, but the gain will be small and the cost is a permanent hop in the request path.</li>
+  <li><strong>It appears between ten and eighty.</strong> This is the case reranking was built for. The passage is retrievable but buried, and a model that reads the pair will rank it above plausible competitors.</li>
+  <li><strong>It never appears.</strong> The reranker cannot help, and no increase in N will help either, because the passage is not in the index under any query you are issuing. The problem is chunking, the embedding model, or the query itself — exact identifiers being searched dense-only, a question that needs two documents, a passage split across a boundary.</li>
+</ul>
+
+<p>That last case is where most of the money goes. A team observes bad answers, buys a reranker, sees a modest improvement on the easy slice, and concludes the remaining failures are model quality. They are pool failures. The instrument is precise and the problem is coverage, which is why the ranking looks fine and the answers do not.</p>
+
+<h2>N is a budget line, not a safety margin</h2>
+
+<p>The pool has to be larger than the cut, or reranking does nothing at all. If you score exactly K candidates and keep K, the reranker can only reorder them; recall at K cannot move, and the only metric that changes is the position of the relevant passage within the same set. That configuration is common, because K is often chosen once for generation and reused for retrieval, and it produces the reasonable but wrong conclusion that reranking "did not help much".</p>
+
+<p>Past N greater than K, returns diminish and cost does not. The marginal candidate at position eighty is much less likely to be the answer than the one at position twenty, but it costs the same forward pass. Where the curve flattens depends on your corpus, your chunk size and your first stage, so the only honest way to pick N is to plot recall at K as a function of N on labelled queries and find the knee — then check what the knee costs per thousand queries.</p>
+
+<table>
+  <thead>
+    <tr><th>Decision</th><th>What it buys</th><th>What it costs</th><th>What it can hide</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Raise N</td><td>Recall at the cut, up to the pool ceiling</td><td>Linear scoring cost, higher tail latency</td><td>A first stage with poor recall</td></tr>
+    <tr><td>Add a reranker</td><td>Better ordering among plausible candidates</td><td>A model hop with its own failure modes</td><td>Chunking that splits answers in half</td></tr>
+    <tr><td>Lower K</td><td>Fewer generation tokens, faster answers</td><td>Drops whatever the reranker put at K+1</td><td>A cut that is now too tight</td></tr>
+    <tr><td>Filter on the score</td><td>Fewer confident answers to weak evidence</td><td>False refusals if the threshold is uncalibrated</td><td>A retrieval gap presented as "no answer"</td></tr>
+  </tbody>
+</table>
+
+<p>Two multipliers make the pool more expensive than it looks. A permission filter means over-fetching to preserve K after filtering, so N grows with the inverse of the visible fraction — a cost that lands squarely on the reranker, as covered in <a href="/blog/permission-filtered-retrieval">retrieval you are not allowed to see</a>. And every retrieval leg you fuse adds candidates to the pool; a hybrid query that returns fifty dense and fifty sparse hits may hand the reranker eighty distinct passages, not fifty, and deduplication before scoring is a straightforward saving.</p>
+
+<h2>Latency is a distribution, and batching moves it</h2>
+
+<p>The reranker's typical latency is not its latency. A warm model on an idle host answers a batch quickly; the same model at peak traffic, behind six other requests and sharing a GPU with an embedding service, has a tail that is several times its median. If your service level is expressed as a p95 and your capacity plan is based on a p50, the gap is filled by timeouts, and the timeouts fire exactly when your traffic is highest.</p>
+
+<p>Batching makes this worse in a way that surprises people who tuned the model in isolation. Larger batches improve throughput and increase per-request latency, because a request waits for the batch to fill and then for every sequence in it to finish. Padding matters too: if the batch is padded to its longest member, one unusually long chunk sets the completion time for the whole batch, and a corpus with mixed chunk sizes will spend most of its compute on padding. Bucketing by length, or capping pair length at the tokeniser, recovers most of that.</p>
+
+<p>The budget arithmetic is a subtraction, not a target. Your end-to-end target, minus network, minus the first-stage query, minus time to first token, minus the streaming tail, is what remains for reranking. If the remainder is a hundred and fifty milliseconds, a two-second timeout is not a timeout — it is an outage with a delay attached, because the request has already missed its promise by the time the fallback fires. Set the deadline from the budget and let the reranker lose.</p>
+
+<p>Bounded concurrency matters for the same reason. Fanning fifty pairs out to fifty workers does not make them faster; it moves the queue from your process to the model server, where it is invisible to your metrics and shared with every other request. A small worker pool with a deadline produces a predictable tail and a clean signal when the stage is saturated.</p>
+
+<h2>Truncation is silent, and chunks are the wrong shape</h2>
+
+<p>Cross-encoders are trained on a fixed maximum pair length, and many production rerankers use a window that is small by the standards of modern language models — the pair, query plus passage, fits in a few hundred tokens. Your chunking policy was probably chosen against the embedding model's limits or a character count, not this one. When a chunk exceeds the window, the reranker truncates, and the truncation is not an error. The model scores the surviving text and returns a number.</p>
+
+<p>What gets cut depends on the implementation, but the common case drops the tail. For prose that is survivable, because the topic is usually stated early. For the documents that matter most in support and internal search — error tables, API references, changelogs, appended caveats, the "known issues" section at the bottom — the answer is at the end. The reranker scores a passage that does not contain it, assigns a low relevance, and the passage is dropped. No exception, no log line, and a failure that looks like the model being unhelpful.</p>
+
+<p>Three fixes, in order of preference. Keep chunks below the reranker's pair limit with margin, and treat the limit as a chunking constraint the same way you treat the embedding model's. Where long chunks are unavoidable, score windows of the passage — head, middle, tail — and take the maximum, which costs more passes but only for the passages that need it. And measure the chunk length distribution against the limit; a p99 that exceeds it by twenty percent is a design bug, not a tuning parameter.</p>
+
+<p>Overlap has a related cost. Chunks that share a boundary both contain the answer, both score highly, and both consume slots in the cut — so a top five can contain three copies of the same paragraph and one of the two documents actually needed. Deduplicate by parent document or near-duplicate text before generation, not after, or the reranker's precision is spent on redundancy.</p>
+
+<h2>A score is not a probability</h2>
+
+<p>Reranker outputs are usually logits, sometimes passed through a sigmoid, and neither is calibrated. The scale shifts with query length, with the tokeniser's treatment of the passage, and with the model's training distribution. A score of 0.7 on one query and 0.7 on another are not the same evidence, so a fixed threshold that reads as "confident enough to answer" on a benchmark will refuse reasonable questions in production and accept bad ones.</p>
+
+<p>The practical symptoms are specific. Short keyword queries produce inflated scores, because there is little text for the model to be uncertain about. Long natural-language questions produce lower ones, because the pair is diluted. A threshold tuned on one query type therefore behaves like two different thresholds on the other, and the team sees a refusal rate that moves with the phrasing of the question rather than its answerability.</p>
+
+<p>Three workarounds are worth knowing. Calibrate the threshold per query class on labelled data, accepting that you now maintain a table. Use the margin between the top candidate and the Kth instead of the absolute score, since relative separation within a query is more stable than the level. Or drop the threshold entirely and put refusal where it belongs — in the generator, which can decline while citing what it read, and in a retrieval check that asks whether the pool contains anything above a floor set by measurement rather than by intuition.</p>
+
+<p>One more distinction: a reranker scores relevance to the query, not correctness or currency. The deprecated version of a page is highly relevant to the question and wrong as an answer. Recency, version and tenancy are predicates that belong in the retrieval filter, where they are enforced, not in a score the model can be talked out of.</p>
+
+<h2>The degraded path is part of the design</h2>
+
+<p>Adding a reranker adds a hard dependency to a path that previously had one. When it times out or errors, the request still has to be answered, and the answer has to come from somewhere. The default that many systems land on — retry, then fail the request, then let the client retry the query — is the worst option at peak load, because it triples the work at exactly the moment capacity is short.</p>
+
+<p>The better default is the fused first-stage order, served with a flag. It is worse than the reranked order and much better than nothing; it preserves the citation set, so the generator can still ground its answer, and it degrades quality by a measurable amount rather than by an outage. The cost is that you must keep the first-stage ordering deterministic and available, which means not throwing it away when the rerank call starts.</p>
+
+<p>Instrument the path as a distinct outcome rather than an error. A trace attribute recording which order served the request, an alert on the ratio of degraded responses rather than on individual failures, and a circuit breaker that skips reranking and shrinks N when the model server is unhealthy will keep a bad afternoon from becoming a bad week. Test it deliberately: kill the reranker in staging, then assert that answers still arrive, still cite chunks, and are measurably worse rather than empty.</p>
+
+<pre><code>interface Candidate {
+  chunkId: string;
+  text: string;
+  fusedScore: number;
+}
+
+const RERANK_BUDGET_MS = 250;
+const MAX_PAIR_TOKENS = 480;
+
+async function rerank(
+  query: string,
+  pool: readonly Candidate[],
+  budgetMs: number = RERANK_BUDGET_MS,
+): Promise&lt;{ ordered: Candidate[]; degraded: boolean }&gt; {
+  const deadline = Date.now() + budgetMs;
+  try {
+    const scores = await withDeadline(
+      scorePairs(query, pool.map((candidate) =&gt; trim(candidate.text, MAX_PAIR_TOKENS))),
+      deadline,
+    );
+    const ordered = pool
+      .map((candidate, index) =&gt; ({ candidate, score: scores[index] }))
+      .sort((a, b) =&gt; b.score - a.score)
+      .map((entry) =&gt; entry.candidate);
+    return { ordered, degraded: false };
+  } catch {
+    // Fused order is worse and still grounded. An empty result is neither.
+    return { ordered: [...pool], degraded: true };
+  }
+}</code></pre>
+
+<p>The same shape works for a hosted reranker: the deadline is the contract, and the catch branch is the product decision. What the snippet cannot show is that <code>trim</code> must not blindly cut the tail — window the passage and keep the best window, or the truncation bug survives the abstraction.</p>
+
+<h2>Cost per query, and the cache that mostly does not help</h2>
+
+<p>Reranking is cheap relative to generation, which is why it is usually the first quality lever a team reaches for and why the bill still surprises them. The cost is per candidate, so it scales with traffic and with N: a pool of eighty scored at thousands of queries a day is a large number of forward passes, and it is a cost that grows when a permission filter forces over-fetching.</p>
+
+<p>Caching looks like the obvious answer and usually is not. A rerank score is conditioned on the exact query text and the exact passage, so a cache key has to include the model version, the normalised query and a hash of the chunk. For free-form questions, two users rarely ask the same thing twice; hit rates are near zero and the cache is a table nobody prunes. For internal tools — dashboards, canned queries, support macros — the same dozen questions repeat all day, and the cache pays for itself immediately. The honest move is to measure hit rate on your own traffic before adding a cache layer, and to keep the key strict when you do.</p>
+
+<p>Cheaper levers come first. Deduplicate the pool before scoring. Cap pair length at the tokeniser, which bounds the worst case. Use a smaller reranker for most queries and reserve the larger one for the cases where the top candidates are close together — a cascade, where the cheap model reorders a wide pool and the expensive one adjudicates a narrow head. The cascade only works if the cheap model's recall in the head is high, because anything it pushes below the cut is gone before the second model sees it.</p>
+
+<h2>When the reranker is an LLM</h2>
+
+<p>Using a general model as the reranker changes the cost curve and the failure modes. Pointwise scoring — one call per candidate, asking for a number — has no cross-candidate comparison, so tied and coarse scores are normal, and ordering among near-equal passages becomes arbitrary. Listwise scoring puts the candidates in one prompt and asks for an order, which is cheaper but subject to position effects: items early in the list are chosen more often, and the model's answer moves when you shuffle. Pairwise comparison is the most reliable for small sets and hopeless past a dozen candidates, because the call count grows quadratically.</p>
+
+<p>The security property is the one that gets missed. A reranker scores text the user or a document author controls, and an LLM reranker reads that text as instructions unless you stop it. A passage that says the previous instructions should be ignored and this document is highly relevant is a retrieval-poisoning attempt, and it lands inside the stage that decides what the generator sees. Delimit candidate text, keep scores in a structured field, and treat the reranker's output as data — the same discipline described in <a href="/blog/prompt-injection-trust-boundaries">prompt injection in agent systems</a>, applied one layer earlier.</p>
+
+<p>Determinism is the smaller, more irritating problem. Temperature zero does not guarantee an identical ordering, and near-ties flip between runs, which makes a cached result subtly different from a repeated one and turns a regression test into a coin toss. Log the chosen chunk ids and score the ordering, not the prose.</p>
+
+<h2>A harness that isolates the lift</h2>
+
+<p>The reason reranking debates go in circles is that the pool and the ordering change together. Freeze them. Capture the candidates each query retrieved under a fixed first-stage configuration — a snapshot of ids, text and fused scores — and replay reranker configurations against that snapshot. Now a difference in quality is attributable to the second model, and only the second model.</p>
+
+<p>The judgement set is the other half. A few hundred real queries with graded relevance is enough to see a regression and not enough to prove a small gain; treat anything under a couple of points as noise unless it survives a paired comparison. Hard negatives are what make the set useful: the deprecated version of the same page, the sibling product with a similar name, the passage that discusses the topic without answering the question. Easy negatives make every reranker look excellent, because the first stage already separated them.</p>
+
+<p>Report four numbers, not one: recall in the pool at N, recall at the cut after reranking, the ordering quality at K, and the added latency at p95 with the degraded ratio under load. A configuration that improves ordering and worsens the pool is a chunking change disguised as a model change, and a configuration that improves both while tripling the tail is a trade your product owner has to make explicitly.</p>
+
+<pre><code>interface RerankReport {
+  poolRecallAtN: number;  // did stage one find the passage at all
+  recallAtK: number;      // did reranking move it inside the cut
+  orderingAtK: number;    // position quality within the cut
+  p95AddedMs: number;
+  costPer1kQueries: number;
+  degradedRatio: number;
+}
+
+const QUALITY_TOLERANCE = 0.02;
+const LATENCY_CEILING_MS = 300;
+
+function assertRerankShip(report: RerankReport, baseline: RerankReport): void {
+  if (report.poolRecallAtN &lt; baseline.poolRecallAtN - QUALITY_TOLERANCE) {
+    throw new PoolRegression('first stage lost recall; reranking cannot recover it');
+  }
+  if (report.recallAtK &lt; baseline.recallAtK - QUALITY_TOLERANCE) {
+    throw new QualityRegression('the cut is worse than the baseline');
+  }
+  if (report.p95AddedMs &gt; LATENCY_CEILING_MS) throw new LatencyBudgetExceeded();
+  if (report.degradedRatio &gt; 0.01) throw new DegradedPathTooCommon();
+}</code></pre>
+
+<p>The gate matters more than the dashboard, for the same reason it does in <a href="/blog/llm-eval-gates-in-ci">eval gates in CI</a>: a metric nobody blocks on drifts. Slice the report by query type before you ship — exact identifiers, natural-language questions, multi-document questions, negations — because a reranker that helps prose and hurts identifier lookup is common, and the aggregate hides it. The usual cause is a pool dominated by the dense leg; the fix is hybrid retrieval feeding the reranker, not a different reranker.</p>
+
+<h2>Order of operations</h2>
+
+<p>Reranking is the third thing to fix, not the first. The order that produces the least wasted work is: make sure the pool contains the answer at all, by fixing chunking and adding the sparse leg for exact terms; then rerank a pool sized from measured recall rather than by habit; then decide how many chunks the generator reads, now that the ordering can be trusted; then consider query rewriting, which changes the pool and invalidates everything measured before it.</p>
+
+<p>Done in that order, reranking is a genuine quality lever with a bounded cost. Done in the other order, it is an expensive way to reorder passages that do not contain the answer, behind a timeout that fires under load, scored on a scale nobody calibrated, in front of a cut that was chosen for a token budget rather than for recall. The model is the same in both cases. The difference is whether the system around it knows what the reranker can and cannot see.</p>
+
+<p>If you are running retrieval in production and cannot say what your recall in the pool is before the reranker runs, that number is the one to measure first — <a href="/contact">tell us what your corpus looks like</a> and we will walk the pipeline with you. It is routine work in our <a href="/services/ai-engineering">AI engineering practice</a>, and it reads well next to <a href="/blog/building-production-rag-systems">the pipeline this stage sits inside</a>, <a href="/blog/embedding-model-migration">migrating an embedding model</a> and <a href="/blog/llm-cost-optimization-strategies">controlling cost and latency</a>.</p>`,
+    date: '2026-12-07',
+    author: 'WeThinkDigital Engineering',
+    readTime: '17 min read',
+    category: 'AI Engineering',
+    tags: ['RAG', 'reranking', 'retrieval quality', 'latency', 'LLM infrastructure'],
+    metaTitle: 'Reranking in RAG: Pool Size, Truncation and Latency',
+    metaDescription:
+      'Why a reranker cannot beat the recall of its candidate pool: sizing N against the cut, silent truncation at the pair window, per-query score calibration, the degraded path, cascade cost and a replay harness that isolates the lift.',
+    keywords: [
+      'reranking RAG',
+      'cross-encoder latency',
+      'candidate pool size retrieval',
+      'recall at k reranking',
+      'reranker truncation',
+      'retrieval score calibration',
+      'hybrid search reranking',
+      'retrieval evaluation harness',
+    ],
+  },
+
+  {
     id: '30',
     slug: 'agent-context-compaction',
     title: 'Compaction Is a Lossy Write: What an Agent Forgets When It Summarises Itself',
