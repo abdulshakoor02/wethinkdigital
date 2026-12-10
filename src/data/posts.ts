@@ -9,6 +9,206 @@ import type { BlogCategory, BlogPost, PostSummary } from '@/types/blog';
  */
 export const blogPosts: BlogPost[] = [
   {
+    id: '32',
+    slug: 'vector-index-recall-efsearch-filtering',
+    title:
+      'The Vector Index You Did Not Tune: efSearch, Graph Degree and the Filter That Empties a Result Set',
+    excerpt:
+      'An approximate index is allowed to miss, and a filter applied after the scan decides how often it does. Setting search breadth from the cut, sizing the graph against memory arithmetic, filter strategies that survive low selectivity, quantization with rescoring, dead nodes in a graph that never forgets, and a harness that measures recall against exact search instead of trusting a benchmark.',
+    content: `<p>A user reports that the assistant cannot find a policy document. The document is in the corpus, the chunk that answers the question is in the table with the right embedding, and the endpoint returns eight passages — none of them it. The team spends a day suspecting the embedding model and half a day suspecting the reranker, then finds the cause in a query plan: the query filters by tenant and document type, the filter matches about two percent of the rows, and the vector index was asked for its forty nearest neighbours before the filter ran. Two of those forty survived. The answer was not among them.</p>
+
+<p>Nothing here failed in the sense of throwing an error. An approximate nearest-neighbour index is approximate by contract: it tries to find the true nearest neighbours and is permitted to miss. That permission is why it is fast, and it is also why a corpus can be well chunked, correctly embedded and still fail to surface the passage a user needs. "We have an index, so retrieval works" is a belief about a system nobody measured.</p>
+
+<p>This is the layer underneath the retrieval quality conversation: what the graph search actually does, which parameters are per query and which require a rebuild, why a filter applied after the scan can return nothing from a corpus of millions, what quantization trades away, and how to measure the recall you are getting rather than the recall a vendor benchmark reported on a different corpus.</p>
+
+<h2>A recall number belongs to a configuration</h2>
+
+<p>Recall at K is not a property of an embedding model or a database. It is a property of a configuration on a corpus: this many vectors, this index build, this candidate-list size, this filter, this K. Change any one of them and the number changes. That is why "our vector search has 95% recall" is not a sentence that means anything until you say which 95%, on what, and against what.</p>
+
+<p>The only honest measurement is against exact search. Take a sample of real queries, run them without the index — a sequential pass that computes the distance to every candidate and sorts — and keep the true top K. Then run the same queries through the index and count how many of the true top K came back. That ratio is recall at K. The brute-force pass is slow and that is fine: it runs on a sample, offline, on a schedule, and it is the only ground truth you will ever have.</p>
+
+<p>Three details separate a measurement from a decoration. The sample has to come from real traffic, because synthetic queries cluster differently from the ones users type. The filter has to be applied in both arms, because recall under a filter is a different number from recall without one, usually a much worse number. And the sample has to be stratified: recall over the whole corpus can look acceptable while the bucket that matters — one large tenant, one document class, one language — sits far below it. An average over a mixed distribution is how a badly tuned index hides.</p>
+
+<h2>What the graph actually does</h2>
+
+<p>HNSW builds a multi-layer proximity graph. Every vector is a node, edges connect it to some of its near neighbours, and the layers get sparser towards the top so a search can take long hops first and short hops later. A query is embedded, the search starts at an entry point in the top layer, greedily walks to the closest node it can see, drops a layer, and repeats. At the bottom layer it stops being greedy: it keeps a candidate list of the best nodes found so far and expands the closest unvisited one until no unvisited candidate can beat the worst entry in the list.</p>
+
+<p>That list is the entire quality dial at query time. Its length is the search breadth — <code>ef_search</code> in the Postgres extension, <code>hnsw_ef</code> or <code>ef</code> elsewhere — and it makes the query a beam search rather than an exhaustive one. A wider beam explores more of the graph, so it is less likely to be trapped in a region that looks locally close and is globally wrong. A narrower beam returns faster and misses more.</p>
+
+<p>The miss is structural, not random. Graphs are built incrementally, so a node's edges reflect the neighbours that existed when it was inserted, and two clusters that are close in distance can be far apart in graph hops. A query that lands on the wrong side of such a boundary needs a wider beam to cross it. That is why recall is not uniform across a corpus: the passages that go missing tend to come from the same region, and the user experiences it as a topic the assistant simply does not know about.</p>
+
+<h2>Search breadth is a per-query budget wearing a config file's clothes</h2>
+
+<p>The first thing to check is also the most common silent bug: the index returned fewer rows than you asked for and nobody noticed. An HNSW scan returns at most <code>ef_search</code> rows regardless of your <code>LIMIT</code>. Ask for fifty with the common default of forty and you get forty — no error, no warning, no log line. Downstream, the code that expected fifty candidates passes forty to the reranker or the prompt builder, and a cut that was supposed to have slack has none. The symptom is a quality ceiling that no amount of prompt work moves.</p>
+
+<p>So set the breadth from the cut rather than from the default: at least the number of candidates you intend to keep, plus the margin the next stage needs. If the reranker scores eighty candidates, the scan has to produce eighty before deduplication, and more if you are fusing a second retrieval leg. The relationship is a floor, not a target.</p>
+
+<p>The second thing to check is scope. On Postgres, breadth is a session setting that can be changed per query with <code>SET LOCAL</code> inside a transaction; on most managed services it is a request parameter. That matters because the right value is not uniform across endpoints. A typeahead showing five suggestions can run a narrow beam and answer in a couple of milliseconds. A question that will be answered by a model reading eighty passages needs a wide one. A single global default forces both to share a compromise, and the compromise is always wrong for one of them.</p>
+
+<p>The cost curve is roughly linear in the beam and worse at the tail. Doubling the candidate list roughly doubles the graph work per query, and the p99 grows faster than the p50 because a wider beam holds more state and touches more memory per request. Under concurrency the effect compounds: each query keeps its candidate list for longer, so a fixed worker pool serves fewer requests per second, and the queue in front of the database grows. Tuning on a single idle client is how teams conclude that a wide beam is free.</p>
+
+<h2>Graph degree is memory and build time</h2>
+
+<p>The build-time parameters are a different kind of decision. <code>m</code> is the number of edges a node keeps per layer — the bottom layer usually keeps twice that — and <code>ef_construction</code> is how hard the builder searches for those neighbours while inserting. Higher values produce a better-connected graph, so recall at any given breadth improves. They also increase build time, insert cost and memory, and they cannot be changed without rebuilding the index.</p>
+
+<p>Run the arithmetic before choosing. A 1,536-dimension float32 vector is about 6 KB. A million of them is about 6 GB of raw vectors before any index structure exists, and the graph adds a few percent on top: with <code>m</code> at sixteen, a node holds roughly thirty-two links at the bottom layer at four bytes each, so around 128 bytes per vector, or about 0.13 GB per million. The vectors dominate. That is the fact that should drive the decision, because it means paying for graph quality is cheap relative to what you are already storing, and it means the memory wall is hit by dimensions and row count, not by <code>m</code>.</p>
+
+<p>Two corollaries follow. First, if the index does not fit in memory, page faults will destroy the latency you were tuning for, and the fix is fewer bytes per vector — half precision, or quantization — not a smaller graph. Second, because <code>m</code> and <code>ef_construction</code> require a rebuild, they are worth getting roughly right once and then leaving alone. The parameter that should change often is the breadth, because it is the one that costs nothing to change and can be set per query.</p>
+
+<table>
+  <thead>
+    <tr><th>Lever</th><th>Set when</th><th>What it buys</th><th>What it costs</th><th>What it hides</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Search breadth</td><td>Per query</td><td>Recall against the graph's true neighbours</td><td>Latency, worse at the tail</td><td>A graph too poorly connected to help</td></tr>
+    <tr><td>m / efConstruction</td><td>Build time</td><td>A better-connected graph, a higher recall floor</td><td>Build time, insert cost, some memory</td><td>Chunking that splits answers in half</td></tr>
+    <tr><td>Quantization</td><td>Index type</td><td>Index fits in memory at scale</td><td>Distance error, a rescoring pass</td><td>Recall lost to compression</td></tr>
+    <tr><td>Partial index or partition</td><td>Schema</td><td>Filter selectivity stops mattering</td><td>One index per partition, more DDL</td><td>Questions that span partitions</td></tr>
+    <tr><td>Iterative scan</td><td>Query setting</td><td>Keeps walking until the filter is satisfied</td><td>Unbounded work without a cap</td><td>A filter that matches almost nothing</td></tr>
+  </tbody>
+</table>
+
+<h2>The filter runs after the index, and that is the whole bug</h2>
+
+<p>Here is the arithmetic that produces empty result sets. With approximate indexes, the metadata filter is applied to the rows the index returned, not to the rows it considers. A candidate list of forty against a filter matching ten percent of the corpus leaves about four survivors on average. At one percent it leaves 0.4, which is to say usually nothing and occasionally one row. At a tenth of a percent — an entire small tenant's slice of a large shared table — the endpoint returns an empty list and the application reports "no relevant documents".</p>
+
+<p>This is not a defect in the database. It is the documented behaviour of post-filtering, and it is the most common cause of "retrieval is broken for this customer" in a multi-tenant system. The corpus is fine. The embeddings are fine. The filter does exactly what it was asked, to a result set that was already too small to contain the answer.</p>
+
+<p>Four ways out, and they are not interchangeable.</p>
+
+<ul>
+  <li><strong>Raise the breadth until the filter is satisfied.</strong> Cheap to try, and it works up to a point: forty becomes four hundred becomes four thousand. Cost grows linearly while the survival rate stays fixed, so a filter at half a percent needs a candidate list in the thousands to return ten rows. At that point the scan is a sequential pass with extra steps.</li>
+  <li><strong>Iterative scanning.</strong> Recent versions of the Postgres extension added a mode that keeps walking the graph when the filter removes too many rows, bounded by a maximum number of tuples visited and a memory multiplier. It restores the row count and the recall, and it moves the cost into exactly the queries with selective filters: a query that took three milliseconds at default settings can take seventy when the scan has to cross most of the graph to find ten survivors. The tuple cap is the safety valve, and when the cap is hit you are back to returning fewer rows than requested — silently.</li>
+  <li><strong>Partition the index so the filter is structural.</strong> A partial index per tenant, a collection per tenant, or an index over the filtered column's hot value. The filter disappears from the query because the index only contains rows that pass it, so selectivity stops mattering. The cost is one index per partition, more schema management, and a rebuild per partition when the shape changes. For a small number of large tenants this is the correct answer and it is unglamorous.</li>
+  <li><strong>Over-fetch, filter, then sort exactly.</strong> Ask the index for a larger pool, apply the filter in the surrounding query, and order the survivors by exact distance. It works when the filter is not too selective and the pool can absorb the loss. It is the same move as sizing a reranker pool, with the same ceiling: if the pool contains no passing row, no re-sort can invent one.</li>
+</ul>
+
+<p>One trap sits under all four. Changing the breadth can change the query plan: a larger candidate list makes the index scan look more expensive to the planner, which may switch to a sequential scan with an exact sort — perfect recall, much worse latency, and a plan that flips depending on a session setting. Inspect the plan at the value you will actually run, not the one you tuned with.</p>
+
+<h2>Quantization moves the error; it does not remove it</h2>
+
+<p>When the index no longer fits in memory, compression is the lever. Scalar quantization stores each component in eight bits instead of thirty-two, cutting the vector to a quarter. Binary quantization reduces each component to a single bit — a thirty-two-fold reduction — and replaces the distance computation with a population count. Both change the geometry: the distances the index compares are approximations of the distances you care about, and near-ties become coin flips.</p>
+
+<p>The standard recovery is a second pass. The index stores compressed vectors for navigation and keeps the full-precision vectors somewhere cheaper — on disk, in a column, in a side table — and the top candidates from the compressed scan are rescored exactly before the cut is taken. That works, with two conditions. The rescoring pool has to be wide enough that the true answer is inside it, which means the compressed stage must over-fetch deliberately. And the compressed stage's recall has to be measured rather than assumed: binary quantization in particular can be excellent on one embedding model and mediocre on another, because it depends on how the model distributes variance across dimensions.</p>
+
+<p>The failure mode to watch for is a quality drop that arrives with a memory saving and gets attributed to the model. Nothing in the response says "compressed". The rows come back ordered, plausible, slightly wrong, and the only way to see it is the same exact-search comparison you should already be running.</p>
+
+<h2>Deletes, updates, and a graph that never quite forgets</h2>
+
+<p>An index is a copy of your data with its own lifecycle, and the copy does not always follow the original. Deleting a row does not remove a node from an HNSW graph — the edges are baked into its neighbours, and excising a node from the middle would break connectivity. So the row is marked dead, the graph entry stays, and the search visits it, discovers it is dead and moves on, spending work on nothing. An update is a delete plus an insert. Over months of churn a meaningful fraction of the graph can be dead weight, and both recall and latency degrade with no configuration change to explain it.</p>
+
+<p>The maintenance is unglamorous and easy to skip: vacuum the table so dead tuples are actually reclaimed, monitor the ratio of dead entries to live ones as a first-class metric, and rebuild or re-optimize on a schedule that matches your churn. An index tuned at ten million rows that has absorbed two million deletions is not the index you benchmarked.</p>
+
+<p>Freshness has the same shape. Systems that write vectors into segments and merge them in the background serve a query from the segments that exist, and a document ingested a second ago may sit in a segment the search did not probe. That is usually acceptable — an index is not a transaction log — but it has to be a decision rather than a surprise. If a workflow writes a document and immediately asks a question about it, the read path needs a wait, a read-your-writes mechanism, or an explicit exact-search fallback for that case. This is the same class of problem as <a href="/blog/embedding-model-migration">migrating an embedding model</a>, where old and new indexes coexist and every query has to pick one: the index is a derived artifact, and derived artifacts drift.</p>
+
+<h2>Measure the recall you have, not the recall you bought</h2>
+
+<p>The harness is small, and it is the only thing that turns this from folklore into engineering. Sample real queries, stratified by filter selectivity. Compute exact top K for each with the filter applied. Run the same query and filter through the index at several breadths. Record four numbers per point: recall at K, rows actually returned, p50 and p95 latency. Then plot recall against latency and pick the knee, per bucket.</p>
+
+<pre><code>interface SweepPoint {
+  efSearch: number;
+  recallAtK: number;
+  rowsReturned: number;
+  p50Ms: number;
+  p95Ms: number;
+}
+
+interface QueryCase {
+  embedding: number[];
+  filter: Record&lt;string, string&gt;;
+  exactTopK: string[]; // ids from a full scan with the filter applied
+}
+
+async function measureAt(
+  queries: readonly QueryCase[],
+  efSearch: number,
+  k: number,
+): Promise&lt;SweepPoint&gt; {
+  const latencies: number[] = [];
+  let hits = 0;
+  let rows = 0;
+
+  for (const query of queries) {
+    const started = performance.now();
+    const found = await annSearch(query.embedding, query.filter, { efSearch, limit: k });
+    latencies.push(performance.now() - started);
+
+    rows += found.length;
+    const expected = new Set(query.exactTopK);
+    hits += found.filter((id) =&gt; expected.has(id)).length;
+  }
+
+  latencies.sort((a, b) =&gt; a - b);
+  const at = (q: number) =&gt;
+    latencies[Math.min(latencies.length - 1, Math.floor(q * latencies.length))];
+
+  return {
+    efSearch,
+    recallAtK: hits / (queries.length * k),
+    rowsReturned: rows / queries.length,
+    p50Ms: at(0.5),
+    p95Ms: at(0.95),
+  };
+}</code></pre>
+
+<p>Two fields in that shape are load-bearing. <strong>Rows returned</strong> catches the silent shortfall: a point whose recall looks acceptable because the denominator shrank is a lie, and averaging rows per query makes it visible. <strong>p95</strong> rather than p50 catches the cost of the wider beam, which is where the tuning decision actually lives.</p>
+
+<p>Then gate it: a recall floor per selectivity bucket, a hard assertion that the row count equals K, and a latency ceiling at p95. Run it on a schedule against a snapshot of production data rather than a fixture — the corpus is the input that changes.</p>
+
+<pre><code>type Bucket = 'broad' | 'mixed' | 'selective';
+
+interface IndexReport {
+  bucket: Bucket;
+  recallAtK: number;
+  rowsReturned: number;
+  p95Ms: number;
+}
+
+const MIN_RECALL: Record&lt;Bucket, number&gt; = { broad: 0.97, mixed: 0.95, selective: 0.9 };
+const P95_CEILING_MS = 120;
+
+function assertIndexShip(report: IndexReport, k: number): void {
+  if (report.rowsReturned &lt; k) {
+    throw new Error(report.bucket + ': returning ' + report.rowsReturned + ' of ' + k + ' rows');
+  }
+  if (report.recallAtK &lt; MIN_RECALL[report.bucket]) {
+    throw new Error(report.bucket + ': recall ' + report.recallAtK.toFixed(3) + ' below floor');
+  }
+  if (report.p95Ms &gt; P95_CEILING_MS) {
+    throw new Error(report.bucket + ': p95 ' + report.p95Ms.toFixed(0) + 'ms over ceiling');
+  }
+}</code></pre>
+
+<p>The floors are yours to set. The point is that they exist, and that the selective bucket gets its own lower floor and its own latency budget. A single global recall target will be met by the broad bucket and quietly failed by the selective one — which is exactly the bucket a tenant-filtered product depends on.</p>
+
+<h2>Order of operations</h2>
+
+<p>Fix the layers in the order their errors compound. First make sure the chunk and its embedding are in the index at all, because no parameter recovers a document that was never written. Then set the breadth from the cut, per endpoint, so the index stops silently truncating below what the next stage needs. Then deal with filters: partition where the tenant boundary is structural, iterative scanning where it is not, and measure what each choice costs at the selectivity your real queries have. Then compress only if memory forces it, and only with an exact rescoring pass and a recall number to prove the compression was cheap. Then rerank, which is worth doing only once the pool contains the answer.</p>
+
+<p>Done in that order, the index is a measured component with a known recall and a known cost. Done in the other order — reranker first, prompt tuning second, index parameters never — the system has a permanent quality ceiling nobody can locate, because every layer above it is being tuned against candidates that were never retrieved.</p>
+
+<p>If you are running retrieval on a corpus you did not build the index for, the first useful number is recall against exact search, sliced by the filters your product actually applies. That measurement is a day's work and it usually explains a year of complaints. <a href="/contact">Tell us what your corpus and filters look like</a> and we will walk the scan with you; this is routine work in our <a href="/services/ai-engineering">AI engineering practice</a>, and it sits underneath the pipeline described in <a href="/blog/building-production-rag-systems">building production RAG systems</a>, the filter problem in <a href="/blog/permission-filtered-retrieval">retrieval you are not allowed to see</a>, the pool arithmetic in <a href="/blog/reranking-candidate-pool-latency">reranking and the candidate pool</a>, and the tenant boundary in <a href="/blog/multi-tenant-isolation-shared-database">tenant isolation in a shared database</a>.</p>`,
+    date: '2026-12-10',
+    author: 'WeThinkDigital Engineering',
+    readTime: '16 min read',
+    category: 'AI Engineering',
+    tags: ['vector search', 'HNSW', 'retrieval quality', 'pgvector', 'index tuning'],
+    metaTitle: 'HNSW Recall: efSearch, Filters and Silent Misses',
+    metaDescription:
+      'Why an approximate vector index returns the wrong ten: setting search breadth from the cut, filter selectivity that starves post-filtered scans, quantization with rescoring, and a recall harness measured against exact search.',
+    keywords: [
+      'hnsw ef_search',
+      'vector index recall',
+      'approximate nearest neighbour recall',
+      'filtered vector search',
+      'pgvector iterative scan',
+      'hnsw m parameter memory',
+      'vector quantization rescoring',
+      'recall at k measurement',
+    ],
+  },
+
+  {
     id: '31',
     slug: 'reranking-candidate-pool-latency',
     title: 'Reranking Buys Recall at the Cut: The Second Model in Your Retrieval Path',

@@ -1,5 +1,11 @@
 [
   {
+    "id": "32",
+    "slug": "vector-index-recall-efsearch-filtering",
+    "title": "The Vector Index You Did Not Tune: efSearch, Graph Degree and the Filter That Empties a Result Set",
+    "date": "2026-12-10"
+  },
+  {
     "id": "31",
     "slug": "reranking-candidate-pool-latency",
     "title": "Reranking Buys Recall at the Cut: The Second Model in Your Retrieval Path",
