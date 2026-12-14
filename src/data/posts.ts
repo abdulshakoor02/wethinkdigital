@@ -9,6 +9,287 @@ import type { BlogCategory, BlogPost, PostSummary } from '@/types/blog';
  */
 export const blogPosts: BlogPost[] = [
   {
+    id: '33',
+    slug: 'webhook-ingestion-signatures-ordering-dedupe',
+    title:
+      'The Webhook Edge: Signatures Over Bytes, Unordered Deliveries and the Events You Will Never See',
+    excerpt:
+      'A webhook endpoint that returns 200 for six weeks can still be losing data. What a signature actually covers, why re-serialising the body breaks it, the delivery id that survives retries and the event id that does not, ordering guarantees that do not exist, status codes that quietly become a retention policy, and the loop you build when your own automation writes back to the platform that emits the events.',
+    content: `<p>A team ships a webhook endpoint in an afternoon. It verifies the signature, parses the JSON, updates the subscription row and returns 200. It works in testing, works on the first real delivery, and then fails for six weeks in a way nobody can see. A slice of payment events never arrives. One customer's plan flips back to cancelled a day after they resubscribed. The handler emits a handful of duplicate invoices that finance reconciles by hand every month. Nothing alerts, because the endpoint returned 200 the entire time.</p>
+
+<p>Webhooks look like an API call in reverse and behave like a distributed system with a hostile input. The sender is a queue you do not control. Its retry policy is a promise about at-least-once delivery and nothing else. Its ordering guarantees are none. The body is bytes arriving from the internet that happen to be signed. Each of those properties has a failure mode that returns 200 while losing data, which is the worst combination available: the one where the dashboard stays green.</p>
+
+<p>This is the ingress problem, and it is upstream of everything else you build. What a signature actually covers, why the timestamp window is a policy with two edges, how a delivery identifier differs from an event identifier, why a payload is a notification rather than the current state of anything, why the status code you return is a retention decision, and the loop you build for yourself when the system on the other side of the webhook is one your own automation writes to.</p>
+
+<h2>A signature covers bytes, not a value</h2>
+
+<p>Every provider signs the raw request body, and every one of them documents it in a sentence that is easy to skim past. Stripe signs a string built from the timestamp header and the exact payload. The Standard Webhooks specification, used by several model providers, signs <code>webhook-id</code>, a full stop, <code>webhook-timestamp</code>, a full stop, then the body bytes. GitHub signs the request body with HMAC-SHA256 and sends the hex digest in <code>X-Hub-Signature-256</code>, prefixed with <code>sha256=</code>. In all three cases the message being authenticated is a byte sequence, and JSON is not a canonical byte sequence.</p>
+
+<p>Which means the most common implementation is wrong. Calling <code>request.json()</code> and then <code>JSON.stringify(body)</code> to rebuild the signing input produces a string that is semantically identical and byte-for-byte different. Three examples, each measured on a current Node runtime:</p>
+
+<ul>
+  <li><code>{"amount":4900.0}</code> round-trips as <code>{"amount":4900}</code>. The trailing zero is legal JSON and does not survive a parse.</li>
+  <li><code>{"amount":1e3}</code> round-trips as <code>{"amount":1000}</code>. Same class of loss, different syntax.</li>
+  <li>Whitespace between tokens disappears entirely, and object keys come back in the engine's order rather than the sender's.</li>
+</ul>
+
+<p>Run HMAC over the original and over the re-serialised version of those inputs and you get two unrelated digests. Verification fails, the endpoint returns 401, and the provider marks the delivery failed.</p>
+
+<p>The diagnostic that makes this recognisable is the shape of the failure, not the fact of it. If every delivery from a provider fails, you are hashing the wrong thing. If roughly nine out of ten succeed and one in ten returns 401, look at the payloads that fail before you look at your clock: they are the ones containing a float, an integer written in exponent notation, a non-ASCII character the sender escaped, or a null that a serialiser dropped. A subset of shapes passes, so the bug survives staging, survives the first week, and produces a support thread about intermittent authentication errors that nobody can reproduce.</p>
+
+<p>The rule is short. Read the body once, as bytes or as text, at the top of the handler, and verify before anything else touches it. In a Next.js route handler that is <code>await request.text()</code> as the first statement of <code>POST</code>, because the body stream can be consumed only once and calling <code>request.json()</code> first destroys the bytes you needed. The same trap exists in every framework with a body-parsing middleware: if the parser runs before your route, the raw body is gone and the frame has thrown it away. Mount the raw parser on the webhook path only, or take the body off the stream yourself before anything else can.</p>
+
+<p>One more variant, because it bites in exactly one situation and then nobody forgets it. GitHub will deliver with <code>application/x-www-form-urlencoded</code> if the webhook is configured that way, and then the payload is not JSON on the wire: it is a form body with a single field named <code>payload</code> whose value is the JSON, percent-encoded. The signature covers the form encoding. Decoding the field and hashing the JSON inside it fails for every delivery, and the fix is to hash exactly what arrived, not the part you were interested in.</p>
+
+<h2>Three header formats and a length that throws</h2>
+
+<p>The formats are close enough to be confused and different enough that a parser written for one silently fails on another. Stripe sends <code>Stripe-Signature: t=1614265330,v1=...</code> and signs <code>timestamp + "." + body</code>. Standard Webhooks sends three headers and a signature header containing one or more space-delimited <code>v1,&lt;base64&gt;</code> entries, because sending several signatures is how a secret rotates without dropping deliveries. GitHub sends <code>sha256=&lt;hex&gt;</code>. A splitter that assumes <code>=</code> separates the version from the digest will parse Stripe's format and produce garbage on a <code>v1,</code> value, and vice versa.</p>
+
+<p>Then there is the comparison, and this is the detail that turns a security check into a 500 at three in the morning. <code>crypto.timingSafeEqual</code> refuses buffers of unequal length, throwing a <code>RangeError</code> with code <code>ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH</code>. The length being compared is attacker-controlled: any request can arrive with a signature header of four characters. So the naive implementation does not return 401 for a forged request, it throws, the framework turns the throw into a 500, and the sender reads a 500 as a transient failure worth retrying. An unauthenticated stranger can now make you retry-storm your own endpoint by sending garbage, and the only signal is a slow rise in error rate.</p>
+
+<p>The shape that holds up: decode the signature to bytes, compare lengths yourself, return false on a mismatch, and only then call the constant-time comparison. Then iterate the signature list rather than assuming one entry, and treat a match on any <code>v1</code> entry as valid.</p>
+
+<pre><code>import { createHmac, timingSafeEqual } from 'node:crypto';
+
+const TOLERANCE_SECONDS = 300;
+
+function verify(request: Request, raw: string): boolean {
+  const id = request.headers.get('webhook-id');
+  const timestamp = request.headers.get('webhook-timestamp');
+  const header = request.headers.get('webhook-signature');
+  if (!id || !timestamp || !header) return false;
+
+  const age = Math.abs(Date.now() / 1000 - Number(timestamp));
+  if (!Number.isFinite(age) || age &gt; TOLERANCE_SECONDS) return false;
+
+  const secret = process.env.WEBHOOK_SECRET;
+  if (!secret) throw new Error('WEBHOOK_SECRET is not configured');
+  const key = Buffer.from(secret.replace(/^whsec_/, ''), 'base64');
+
+  const expected = createHmac('sha256', key)
+    .update(id + '.' + timestamp + '.')
+    .update(raw, 'utf8')
+    .digest();
+
+  return header.split(' ').some((entry) =&gt; {
+    const separator = entry.indexOf(',');
+    if (separator === -1) return false;
+    if (entry.slice(0, separator) !== 'v1') return false;
+    const candidate = Buffer.from(entry.slice(separator + 1), 'base64');
+    // timingSafeEqual throws on a length mismatch, so the length is checked first.
+    return candidate.length === expected.length &amp;&amp; timingSafeEqual(candidate, expected);
+  });
+}</code></pre>
+
+<p>Two details in that block are load-bearing and not obvious. The signature is computed over the identifier and the timestamp as well as the body, so a captured delivery cannot be replayed with a new timestamp: changing the timestamp invalidates the digest. And the identifier is part of the signed content, which gives you a free property later — the dedupe key is authenticated, not merely supplied.</p>
+
+<p>Test this against a known answer rather than against your own signer, because a signer you wrote and a verifier you wrote agree with each other while both being wrong. The specification publishes a vector: secret <code>whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw</code>, id <code>msg_p5jXN8AQM9LWM0D4loKWxJek</code>, timestamp <code>1614265330</code>, body <code>{"test": 2432232314}</code>, expected signature <code>v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=</code>. One assertion, no network, no library. If that string changes, someone edited the key handling, and the interesting part of the diff is where the base64 decode went.</p>
+
+<h2>The timestamp window is a policy with two edges</h2>
+
+<p>The window exists to stop replay. Without it, a delivery captured from a log or a proxy remains valid forever, and an attacker who can observe one request can replay it whenever the effect is convenient. With it, a delivery is only acceptable for a few minutes after it was signed, so a captured request is worthless almost immediately.</p>
+
+<p>Both edges cost something. Too wide, and the replay defence is decorative: five minutes is the usual default, and thirty minutes is a window an attacker can work inside. Too narrow, and your own clock becomes a dependency. A host that has drifted eleven minutes since its last time sync rejects every delivery, and the symptom is indistinguishable from an attack until someone runs <code>timedatectl</code>. The same applies to a sender whose clock leads yours, and to a queue that holds a delivery before it reaches you.</p>
+
+<p>Which means verification failures need a reason attached before they are counted. A bad digest and a stale timestamp are different events: the first is either a configuration mismatch or someone probing the endpoint, and the second is almost always a clock. Collapse them into one <code>401</code> counter and you cannot tell a drift incident from an attack, and the on-call engineer's first move is to relax the tolerance, which is the one change that removes the security property.</p>
+
+<p>There is a subtlety that catches people who use the timestamp as a dedupe mechanism. Stripe regenerates the timestamp and the signature on every retry attempt, so a delivery rejected for staleness comes back later under a fresh signature. Replay protection works; duplicate suppression does not, because the second attempt is a legitimately signed request that has never been seen before. Duplicate suppression has to come from the identifier, and the identifier is the only field that means the same thing on the tenth attempt as on the first.</p>
+
+<h2>Only the delivery id survives a retry</h2>
+
+<p>A provider's retry policy is the part of its contract that determines your design, and the policies differ by orders of magnitude. Stripe retries a failed delivery for up to three days with exponential backoff in live mode, three attempts over a few hours in a sandbox, and stops entirely if the endpoint has been failing long enough to be disabled. Manual resends are available for fifteen days from the dashboard and thirty from the command line. GitHub, by contrast, does not redeliver failed deliveries automatically at all: a delivery that fails is failed, and someone has to notice and redeliver it by hand.</p>
+
+<p>Across all of them, one property holds. The delivery identifier is stable across attempts: GitHub's <code>X-GitHub-Delivery</code> is the same GUID on a manual redelivery as on the original, and the Standard Webhooks <code>webhook-id</code> stays fixed while the timestamp and signature are regenerated per attempt. That identifier is what dedupe has to key on, and it belongs in a unique constraint rather than in application logic.</p>
+
+<pre><code>CREATE TABLE webhook_receipt (
+  provider      text        NOT NULL,
+  delivery_id   text        NOT NULL,
+  event_type    text        NOT NULL,
+  provider_ts   timestamptz NOT NULL,
+  received_at   timestamptz NOT NULL DEFAULT now(),
+  status        text        NOT NULL DEFAULT 'received',
+  attempts      integer     NOT NULL DEFAULT 0,
+  payload       jsonb       NOT NULL,
+  PRIMARY KEY (provider, delivery_id)
+);
+
+-- One row per delivery, or nothing. The second attempt gets no row and stops.
+INSERT INTO webhook_receipt (provider, delivery_id, event_type, provider_ts, payload)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (provider, delivery_id) DO NOTHING
+RETURNING delivery_id;</code></pre>
+
+<p>Use an insert, not a read followed by a write. Two concurrent redeliveries of the same event are the normal case, not an exotic one: a provider that times out at ten seconds and retries while your first attempt is still running will deliver the same id twice, four seconds apart, to two different workers. A <code>SELECT</code> in both workers returns nothing, both proceed, and both write the effect. The unique constraint is the only thing in the system that can adjudicate that race, and it costs one round trip.</p>
+
+<p>The part that is easy to get wrong is what the receipt row means. If you write the receipt and commit, then perform the effect, and then crash, the provider retries and your dedupe correctly skips it: the record exists, so the delivery is considered handled. The work never happened. You have built a filter that converts a crash into silent data loss, and it is worse than no dedupe at all, because the duplicate it prevented was recoverable and the loss it caused is not.</p>
+
+<p>So the receipt is not a boolean, it is a state machine with an owner. Either the effect commits in the same transaction as the receipt — possible when the effect is a row you own, impossible when it is an HTTP call to somebody else's API — or the receipt is <code>received</code> and something must sweep receipts that are still <code>received</code> after a couple of minutes, re-drive them, and mark them <code>processed</code> or <code>failed</code> with an attempt count. The effect, when it is an external call, must be keyed on the delivery id too, so that a sweep re-driving a call that actually succeeded downstream is deduplicated by the receiver rather than by you. That is the same idempotency argument that governs any durable workflow, and the hard case is identical in both places: you cannot make an external system transactional, so you make the retry safe instead.</p>
+
+<p>The last detail is the retention period, and the specification's own suggestion is a trap if you read it as a default. It recommends storing the ids for a short window, with five minutes as the example. Five minutes is correct against a sender that retries inside five minutes and wrong against one that retries for three days: the retry that arrives on day two has never been seen, and its effect happens twice. Set the TTL from the sender's retry horizon, not from a convenient number, and keep in mind that manual resends outlive the automatic ones. A receipts table is small, and there is no good reason to prune it before the provider stops being able to send you that id.</p>
+
+<h2>The payload is a notification, not the current state</h2>
+
+<p>The body was assembled when the event was generated. By the time you read it, three things may have happened: the object changed again, another event about the same object overtook this one, or the delivery itself is a retry from two days ago carrying a snapshot older than the state you already hold. A handler that writes the payload's fields into a row is therefore writing a fact that was true at some point and may be false now.</p>
+
+<p>The reproduction is mundane. A subscription is cancelled, then reactivated, then cancelled again. Four events are generated, the second and third arrive in the wrong order, and the fourth is retried at day two because your endpoint was returning 500 during a deploy. Replaying the day-two retry with its two-day-old snapshot sets the row to whatever the payload said then, and the customer is either paying for something they cancelled or using something they stopped paying for. Neither state throws an error, and both are discovered by a human being annoyed.</p>
+
+<p>There are three ways out, and they are ranked.</p>
+
+<ol>
+  <li><strong>Use the payload as a pointer.</strong> Read the type and the object identifier, then fetch the current state from the provider's API for the fields you act on. Stripe's documentation says this directly: when an event arrives out of order, retrieve the underlying object with the ids in the event. It costs a request per delivery and it is the only approach that is correct without assumptions about ordering.</li>
+  <li><strong>Store events as facts and project.</strong> Keep the deliveries append-only and derive the current state in a projection that can be rebuilt from the log. An out-of-order arrival is then a rebuild rather than a corruption, because the log preserves what you were told and the projection decides what it means.</li>
+  <li><strong>Version the write.</strong> If the provider exposes a version or sequence for the object, store it and reject writes older than what you hold. This works, and it fails silently in one specific way: with no version field, teams reach for the event's creation timestamp, which is recorded to the second. Two events generated in the same second have no order, so a timestamp comparison is a coin flip dressed as a guard. Providers warn about this explicitly, and the warning is easy to read as boilerplate.</li>
+</ol>
+
+<h2>Order is not promised, and missing deliveries are normal</h2>
+
+<p>Stripe states it plainly: events are not delivered in the order they were generated, and creating a subscription can produce a created event, an invoice event, a payment event and a charge event in any sequence. Once you accept that, the handler designs itself differently.</p>
+
+<p>The classic out-of-order bug is a delete that arrives before its create. The delete handler looks up the row, finds nothing, and does the reasonable thing: logs that the object is unknown and returns 200. Then the create arrives and inserts a live row for an object that was already deleted, and it stays live forever, because the delete has already been consumed and the provider will not send it again. A handler that no-ops on a missing row converts an ordering accident into permanent incorrectness. The delete has to be recorded as an intent — a tombstone keyed on the object identifier — and the create has to check for that tombstone before it writes.</p>
+
+<p>The same shape applies to updates that depend on a prior insert: an <code>UPDATE</code> against a row that does not exist yet affects zero rows and returns success. No error, no retry, no trace. If your handler reports success on a zero-row update, you have a delivery path that silently discards events whenever the ordering is inconvenient.</p>
+
+<p>And then the deliveries that never arrive. With a sender that does not retry, every one of your outages is a hole in the event stream, and the hole is invisible from the inside: nothing in your system knows what it was not told. The only mechanism that closes it is reconciliation — a scheduled job that lists the provider's recent objects or events through the API and compares them to what you recorded, then backfills what is missing. It is the least interesting code in the service and the only thing that finds the events lost to a ten-minute deploy, a DNS failover, or an endpoint that the provider disabled after three days of 500s.</p>
+
+<h2>The status code is a retention policy</h2>
+
+<p>Every provider interprets the response as an instruction about whether to try again, which makes the status code a decision about data retention rather than a description of how your code felt. The mapping is short and the failure modes are all in the gaps.</p>
+
+<table>
+  <thead>
+    <tr><th>You return</th><th>The sender reads</th><th>What actually happens</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>200 or 204</td><td>Delivered</td><td>Retries stop. If you acknowledged before persisting and then crashed, the event is gone.</td></tr>
+    <tr><td>400</td><td>Permanent rejection</td><td>Retries stop. A transient database failure reported as 400 discards the event.</td></tr>
+    <tr><td>401</td><td>Permanent rejection</td><td>Retries stop, and a clock-skew incident becomes permanent data loss with no alert.</td></tr>
+    <tr><td>409 or 422</td><td>Permanent rejection</td><td>Correct for a payload that can never be processed, provided you persisted it first.</td></tr>
+    <tr><td>500, 502, 504, timeout</td><td>Transient</td><td>Retried with backoff for as long as the policy allows. Every retry re-executes whatever ran before the throw.</td></tr>
+  </tbody>
+</table>
+
+<p>The rule that governs all five rows: the code must answer "would a second delivery help", not "did my code throw". A database timeout, a deadlock, a connection reset — those deserve a 5xx, because the next attempt can succeed. A well-signed payload your handler cannot make sense of deserves a 4xx, and before you return it you persist the body, because that response is the last time you will see it. And a failure inside your own code — a null dereference on a field that a provider added last week — is genuinely transient from the sender's point of view and permanent from yours, which is why the retry storm is not a provider misbehaving. It is a bug being delivered to you forty times with exponential patience.</p>
+
+<p>The outcome to design against is the quiet one. An endpoint that fails for days gets disabled, and a disabled endpoint does not error, does not alert, and does not queue anything for later. Events simply stop arriving, and the first symptom is a business process that stopped happening, discovered by a human asking why nobody has been notified since Tuesday. The metric that catches it is the age of the last successful delivery per provider, alerted on absence rather than on failure rate. An endpoint with no traffic is not healthy; it is either unconfigured or disabled, and both look the same from the error dashboard.</p>
+
+<h2>Acknowledge fast, work later, and know what you gave up</h2>
+
+<p>The response window is short — GitHub allows ten seconds — which forces the shape of the handler: verify, persist the raw body and the receipt, return 2xx, and do the work from a queue. Doing the work inline means any slow third-party call becomes a failed delivery, and the retry re-executes the part that already succeeded.</p>
+
+<p>The trade is worth stating, because it is not free. If you acknowledge before the work is durable, a crash between the ack and the queue loses the event, and with a sender that does not retry, it is lost permanently. If you acknowledge after the work is durable, the ack path is exposed to the slowness of your own storage, and a slow transaction turns into a timeout, which the sender correctly reads as a failure and retries — producing the duplicate that your dedupe then has to absorb. The correct order is the one that makes the failure recoverable: persist the receipt and the payload in one commit, acknowledge, then process, and make the process step a sweeper-driven state machine so that a crash after the ack is recovered rather than mourned.</p>
+
+<p>Two hardening details belong at this layer, and both are cheap. Cap the body size before you read it, because the signature check happens after the read: an unsigned request with a very large body is a memory problem you have already suffered by the time you discover it has no valid signature. And reject a request whose content type contradicts the provider's configuration before reading the body at all, since a misconfigured webhook is a configuration bug worth failing loudly rather than a payload worth parsing.</p>
+
+<h2>The loop you build yourself</h2>
+
+<p>There is one failure mode that no provider documents, because it is not theirs: the automation writes back to the platform that emits the events, and the write emits an event.</p>
+
+<p>A review agent is a clean example. A pull request is opened, the event fires, the agent reads the diff, posts a review comment. The comment is an event of its own, and the subscription that listens for comment activity matches it. A second run starts, reads the first run's comment as part of the conversation, and posts a reply. The reply is another event. Whether this converges depends on whether the second run decides it has nothing to add, which is a property of a language model on a given day, not a property of the system. And it is not one loop: an agent that also applies labels triggers the edited events, an agent that pushes a fix triggers the synchronise events, and each of those is a separate subscription with its own handler that may share the same dispatcher.</p>
+
+<p>Three controls, and only one of them is a limit.</p>
+
+<ul>
+  <li><strong>An actor check.</strong> Ignore any delivery whose actor is the automation's own identity. This requires the automation to have a stable identity — a bot account or an app id — rather than a display name, because a name is a string someone can change.</li>
+  <li><strong>A provenance check.</strong> Ignore events whose triggering object was last modified by your own credentials. This catches the case where the actor is a machine user shared across several automations and the identity check cannot tell them apart.</li>
+  <li><strong>A hop counter.</strong> Attach a correlation id and an incrementing depth to everything the automation writes, and refuse to act on a depth above two or three. This is the only one that is arithmetic rather than a filter, which matters because a filter can be defeated by a rename, a new bot account, or a second automation nobody told you about — and a counter cannot.</li>
+</ul>
+
+<p>The cost model explains why the counter is not optional. Each iteration is a fresh run with a fresh step budget, so a per-run ceiling does not bound the chain: every individual run terminates correctly inside its allowance while the sequence as a whole does not terminate at all. The thing that must exist is a bound that spans runs, stored somewhere the runs share — the same reasoning as a lease on a shared backlog, applied to a graph of events rather than a queue of tickets.</p>
+
+<p>There is a cheaper signal worth having before the counter. A loop produces deliveries at a rate no human generates: the same object, minutes apart, alternating between two actors, each with a payload referencing the previous artifact. A per-object delivery rate that exceeds a threshold is enough to page someone, and it is measurable from the receipts table you already have.</p>
+
+<h2>A valid signature is not an authorisation</h2>
+
+<p>The signature proves who sent the bytes. It says nothing about who wrote the words inside them, and this is the distinction most often lost. A pull request title, a commit message, an issue body, a support ticket's customer text, a filename, a tag applied by a user: all of it is controlled by whoever created it, and all of it arrives inside an envelope that your endpoint has just verified as authentic. The courier is authenticated. The author is not.</p>
+
+<p>That matters the moment anything downstream reads those fields as instructions rather than as data. An agent whose task description includes the pull request body is reading a field that the sender's signature vouched for and a stranger wrote. The trust boundary is not at the signature check; it is between the envelope and the fields, and a handler that flattens the payload into a prompt has erased the boundary without noticing that it existed.</p>
+
+<p>Two habits make the distinction concrete rather than aspirational. Record the provenance alongside the data in your model — this field came from the provider, this field was authored by a user — so a downstream consumer can make a decision instead of guessing. And keep author-controlled fields away from anything that selects a tool, a filesystem path, a recipient or a query: a title should be rendered, never interpreted. The same rule appears one layer down in every agent system that handles content it did not write, and it does not become weaker because a signature was checked upstream.</p>
+
+<h2>A fixture that signs what will actually arrive</h2>
+
+<p>None of this is testable through the provider's console, and a test that calls your own signer proves only that two functions you wrote agree. The fixture has to produce real bytes and real signatures, and the assertions have to be about effects rather than about responses.</p>
+
+<pre><code>// test/webhook-fixture.ts — test-only. Never imported by app code.
+import { createHmac } from 'node:crypto';
+
+const secret = Buffer.from('whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'.replace(/^whsec_/, ''), 'base64');
+
+export function sign(rawBody: string, id = 'msg_test_1', timestamp = Math.floor(Date.now() / 1000)) {
+  const digest = createHmac('sha256', secret)
+    .update(id + '.' + timestamp + '.')
+    .update(rawBody, 'utf8')
+    .digest('base64');
+  return {
+    body: rawBody, // the exact string that will be posted, not a re-encoding of it
+    headers: {
+      'content-type': 'application/json',
+      'webhook-id': id,
+      'webhook-timestamp': String(timestamp),
+      'webhook-signature': 'v1,' + digest,
+    },
+  };
+}
+
+// The specification's published vector. If this fails, key handling changed.
+export const KNOWN_ANSWER = {
+  id: 'msg_p5jXN8AQM9LWM0D4loKWxJek',
+  timestamp: 1614265330,
+  body: '{"test": 2432232314}',
+  signature: 'v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=',
+};</code></pre>
+
+<p>Seven cases carry almost all of the value, and each one fails for a different reason so the failure message tells you what broke.</p>
+
+<ol>
+  <li><strong>Known answer.</strong> The published vector above, asserted directly against the verifier. Catches a key that was never base64-decoded, a prefix that was left in place, and a concatenation with the wrong separators.</li>
+  <li><strong>Byte fidelity.</strong> Sign a raw string containing <code>4900.0</code>, post it, and assert the handler saw <code>4900</code>. It will — that is the point — and the same test with the signature computed over the re-serialised body must fail, which is the assertion that keeps someone from "simplifying" the handler later.</li>
+  <li><strong>Tampering in an unread field.</strong> Change one byte in a field the handler never reads and assert 401. A verifier that hashes a subset of the object, or that only checks the fields it uses, passes every other test in this list.</li>
+  <li><strong>Staleness.</strong> A timestamp outside the window must be rejected; one inside must be accepted. This is also the test that catches a tolerance of zero, which disables the check rather than tightening it.</li>
+  <li><strong>Replay.</strong> Deliver the same id three times with fresh timestamps and signatures, which is exactly what a real retry looks like. Assert one effect and three 2xx responses.</li>
+  <li><strong>Out-of-order arrival.</strong> Deliver the delete before its create. Assert the final state is deleted, not created. This test is the reason to write tombstones.</li>
+  <li><strong>Crash after receipt.</strong> Make the effect throw after the receipt commits, then run the sweeper. Assert the effect happens exactly once across both attempts. Without this test, the dedupe table is a hypothesis.</li>
+</ol>
+
+<p>Keep the fixture out of the application bundle. A verification bypass guarded by an environment variable — the <code>if (process.env.SKIP_VERIFY)</code> that starts as a local convenience — is the mechanism by which verification is disabled in production by a variable nobody remembers setting, and it is invisible in code review because the branch looks like it is only for tests.</p>
+
+<h2>What to build, in order</h2>
+
+<p>The order matters because each step makes the next one measurable.</p>
+
+<ol>
+  <li><strong>Read the body once, as bytes, before anything else.</strong> Verify against those bytes with a length-checked constant-time comparison and a signature list rather than a single value. Nothing downstream can be correct if this is wrong, and it is wrong in a way that looks like intermittent authentication trouble.</li>
+  <li><strong>Persist the receipt and the raw payload in one commit, then acknowledge.</strong> Key on the provider's delivery id in a unique constraint, and treat the row as a state machine rather than a flag, because a flag that says "seen" is a promise to do work that nothing enforces.</li>
+  <li><strong>Do the work outside the request, and sweep what the request could not finish.</strong> A queue alone is not durability; the sweeper over receipts that are still <code>received</code> is. Give it an attempt count and a terminal failed state, so a poison payload stops rather than cycling.</li>
+  <li><strong>Decide ordering and staleness policy before writing a single projection.</strong> Either fetch current state from the provider, or keep events append-only and project from the log. Do not project from payload fields while claiming the deliveries are unordered; those two statements cannot both be true.</li>
+  <li><strong>Reconcile on a schedule.</strong> List the provider's recent objects and compare them to your rows. This is the only mechanism that recovers the deliveries lost to an outage, a disabled endpoint, or a sender that does not retry, and it is the difference between a system that is usually right and one that can prove it.</li>
+  <li><strong>Bound the feedback loop, and measure it.</strong> An actor check is a filter, a hop counter is a limit, and a per-object delivery rate is the alarm. Ship all three before the automation is allowed to write to a platform that emits events.</li>
+</ol>
+
+<p>None of this is exotic. It is a queue with an untrusted producer, which is a solved problem in every other context and an unexamined one wherever a webhook is involved, because the first version works and the failures are silent. The endpoint that returns 200 while dropping a third of its deliveries is not an obvious bug; it is the default outcome of an implementation that treats an event as an API response arriving backwards.</p>
+
+<p>If you are inheriting an integration that has been quietly wrong since launch — a reconciliation report that never balances, a state that changes without a matching event, a duplicate that finance has learned to expect — <a href="/contact">send us the handler and the sender's documentation</a>. It is a day of reading and a small amount of code to make the losses visible; this is ordinary <a href="/services/software-development">platform engineering</a> in our practice, and it sits alongside <a href="/blog/durable-agent-workflows-retries-compensation">durable workflows and compensation</a> for the effects that leave your database, <a href="/blog/shared-backlog-agent-claims">leases and fencing</a> for the work that must not run twice, <a href="/blog/prompt-injection-trust-boundaries">prompt injection and trust boundaries</a> for what the payload's author is allowed to do, and <a href="/blog/tracing-agent-runs">tracing</a> for the correlation id that has to survive the hop from their queue into your worker.</p>`,
+    date: '2026-12-14',
+    author: 'WeThinkDigital Engineering',
+    readTime: '23 min read',
+    category: 'Software Development',
+    tags: ['webhooks', 'signature verification', 'idempotency', 'event delivery', 'distributed systems'],
+    metaTitle: 'Webhook Ingestion: Signatures, Ordering and Lost Events',
+    metaDescription:
+      'Why webhook handlers return 200 while losing data: HMAC over raw bytes instead of re-serialised JSON, delivery ids that survive retries, unordered events, status codes as retention policy, and the self-triggered loop.',
+    keywords: [
+      'webhook signature verification',
+      'raw body hmac webhook',
+      'stripe webhook idempotency',
+      'github webhook x-hub-signature-256',
+      'standard webhooks spec',
+      'webhook retry duplicates',
+      'out of order webhook events',
+      'webhook replay attack',
+    ],
+  },
+
+  {
     id: '32',
     slug: 'vector-index-recall-efsearch-filtering',
     title:

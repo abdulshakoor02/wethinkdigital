@@ -1,5 +1,11 @@
 [
   {
+    "id": "33",
+    "slug": "webhook-ingestion-signatures-ordering-dedupe",
+    "title": "The Webhook Edge: Signatures Over Bytes, Unordered Deliveries and the Events You Will Never See",
+    "date": "2026-12-14"
+  },
+  {
     "id": "32",
     "slug": "vector-index-recall-efsearch-filtering",
     "title": "The Vector Index You Did Not Tune: efSearch, Graph Degree and the Filter That Empties a Result Set",
