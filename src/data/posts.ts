@@ -9,6 +9,220 @@ import type { BlogCategory, BlogPost, PostSummary } from '@/types/blog';
  */
 export const blogPosts: BlogPost[] = [
   {
+    id: '34',
+    slug: 'prompt-caching-prefix-breakpoints',
+    title:
+      'The Cache You Pay For and Never Read: Prompt Caching, Breakpoints and the Arithmetic of a Prefix',
+    excerpt:
+      'A prefix cache does not ask whether this question resembles an earlier one; it hashes everything from the top of the request to a marked position. Why a write and a read are different line items, where the breakpoint belongs, the lookback window that decides whether a read finds your write, what a fan-out does to a cold prefix, and the two assertions that stop a prompt edit from reducing the hit rate to zero.',
+    content: `<p>A team adds one field to its request, deploys, and waits for the invoice to fall. Two weeks later the bill is higher than it was before, the latency has not moved, and the only evidence that anything changed is in the response's usage object: <code>cache_creation_input_tokens</code> is the size of the prompt on every request and <code>cache_read_input_tokens</code> is zero on every request. They are paying the write premium for a prefix that is rewritten from scratch every time, and no read is coming.</p>
+
+<p>Writes without reads is not bad luck. It is the default outcome of the feature. A prefix cache does not ask whether this question resembles an earlier one. It hashes every token from the top of the request to a marked position, and a hit means some earlier request wrote a hash at exactly that position recently. Two things decide whether you get one: where the mark sits and whether anything above it changes between requests. Get either wrong and the cache stays cold while every call pays the write rate.</p>
+
+<p>This is the cheapest large win available in an LLM system — no model change, no wording change, no output change — and the one most easily undone by a timestamp, a tool description edit or a deploy. What the prefix actually covers, why a write and a read are different line items with different prices, where the breakpoint belongs, the lookback window that decides whether a read finds a write, what a parallel fan-out does to a cold prefix, what happens when the prefix is under the model's floor, and the test that stops a prompt edit from quietly reducing the hit rate to zero.</p>
+
+<h2>A hit is a hash, not a similarity</h2>
+
+<p>When a model processes input tokens it computes intermediate states — key-value tensors — that let it refer back to earlier tokens while it generates. A prefix cache keeps those tensors for a stretch of tokens at the beginning of a request so a later request with the same beginning can skip recomputing them. The stored object is the computed state, not a summary of your prompt, and the match is exact: a hit requires 100 percent identical content up to and including the marked block. Reworded instructions are a miss. The same instruction with one character changed is a miss.</p>
+
+<p>The prefix is assembled in a fixed order: tool definitions first, then the system prompt, then the message history. Each layer sits on top of the one before it, which makes invalidation cumulative. Change a tool description and the system cache and every message cache behind it are stale too, because the bytes the hashes were computed from no longer exist. Append a message at the end of a conversation and only that block is new, because everything above it is unchanged.</p>
+
+<table>
+  <thead>
+    <tr><th>What changes</th><th>Tools cache</th><th>System cache</th><th>Message cache</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>A tool definition: name, description, parameter schema or array order</td><td>invalid</td><td>invalid</td><td>invalid</td></tr>
+    <tr><td>An image added or removed anywhere in the prompt</td><td>valid</td><td>valid</td><td>invalid</td></tr>
+    <tr><td>tool_choice</td><td>valid</td><td>valid</td><td>invalid</td></tr>
+    <tr><td>Thinking configuration or reasoning effort</td><td>model-dependent</td><td>model-dependent</td><td>invalid</td></tr>
+    <tr><td>Web search or citations switched on or off</td><td>valid</td><td>invalid</td><td>invalid</td></tr>
+  </tbody>
+</table>
+
+<p>That table is the Claude Messages API's documented behaviour, and the shape is common to all of them: a change at one level invalidates that level and everything after it. Two rows go further than most people expect. A tool definition is not just a name and a JSON schema — the order of the array and the wording of the description are part of the bytes, so reordering tools or regenerating a description from a template with a build number in it invalidates everything. And parameters that read like behaviour rather than content, such as reasoning effort or a citation toggle, are rendered into the prompt on some models, so changing them per request breaks the cache on every request that changes them.</p>
+
+<h2>Writes and reads are different line items</h2>
+
+<p>The multipliers are what turn caching from a switch into a decision. A write costs more than processing the same tokens uncached, because the provider is storing state it expects to reuse; a read costs a fraction of the base input rate. The published numbers, as of writing:</p>
+
+<table>
+  <thead>
+    <tr><th>Operation</th><th>Claude Messages API</th><th>OpenAI, GPT-5.6 and later</th><th>Gemini 4</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Cache write</td><td>1.25× base input; 2× for the 1-hour lifetime</td><td>1.25× base input; 2.5× for the 12-hour lifetime</td><td>No storage fee (implicit caching only)</td></tr>
+    <tr><td>Cache read</td><td>0.1× base input</td><td>0.1× base input, 0.05× on some models</td><td>0.05× base input</td></tr>
+    <tr><td>Smallest cacheable prefix</td><td>512 to 4,096 tokens, by model</td><td>1,024 tokens</td><td>4,096 tokens</td></tr>
+    <tr><td>Lifetime</td><td>5 minutes, refreshed free on every hit; 1 hour optional</td><td>30 minutes minimum; 12 hours optional</td><td>Best-effort, up to 24 hours</td></tr>
+  </tbody>
+</table>
+
+<p>Take a prefix used n times inside its lifetime. Cached, it costs 1.25 once and 0.1 for each later read, so 1.25 + 0.1(n − 1). Uncached, it costs n. At n = 1 caching is 25 percent more expensive than not caching. At n = 2 it is 1.35 against 2. At n = 10 it is 2.15 against 10, the figure the OpenAI documentation quotes for one write and nine reads. Move to a one-hour write at double the rate and break-even shifts to the third use; ten uses cost 2.9 against 10. A twelve-hour write at 2.5× costs 3.4 across ten uses.</p>
+
+<p>Two rules fall out of that arithmetic. A prefix you will read once should never be cached, because the write premium is a surcharge for nothing. And a prefix you will read repeatedly should be as large as it can honestly be — the whole stable region, not the first paragraph of it — because the saving scales with the size of the prefix while the write is paid once. It also explains why both providers now let you choose the breakpoints and leave everything after the last one at the ordinary input rate, with no write charge: the tail is the part that would be written and never read. Leave it out.</p>
+
+<h2>The breakpoint goes on the last block that does not change</h2>
+
+<p>All of that reduces to one instruction, and it is easy to believe you have followed it when you have not: place the breakpoint at the end of the region that is byte-identical across the requests you want to share, not at the end of the request. When those two positions coincide, as in a growing conversation where each turn only appends, automatic placement handles it. When they do not, automatic placement is actively harmful.</p>
+
+<p>The failure is worth walking through, because it is the exact shape of a stateless RAG request. Suppose the prompt is five blocks of static instruction followed by a sixth block containing a timestamp and the user's question, and caching is left on automatic, which places the breakpoint at the last cacheable block. Request one writes an entry at block six, with a hash that includes the timestamp. Request two, a minute later, has a different timestamp: the hash at block six does not match, the system walks backwards looking for an entry it wrote at an earlier position, and finds nothing, because writes only ever happened at block six. Request two writes block six again. Every request writes; none reads.</p>
+
+<p>The fix is to put the breakpoint on block five. Request one writes the prefix ending at block five. Request two hashes the same prefix, finds the entry, pays the read rate for everything up to the end of the instructions, and processes the timestamp, the question and the retrieved context at the ordinary rate. Nothing about the request changed except the position of one marker.</p>
+
+<pre><code>type Block = { text: string; cacheBreakpoint?: boolean };
+
+// The prefix every request shares. It changes only on deploy.
+const STATIC: Block[] = [
+  { text: SYSTEM_PROMPT },
+  { text: renderToolDefinitions(TOOLS) },
+  { text: FEW_SHOT_EXAMPLES, cacheBreakpoint: true },
+];
+
+// Per-request material is built after the breakpoint and is never written.
+export function buildRequest(req: RequestInput): Block[] {
+  return [
+    ...STATIC,
+    { text: 'customer: ' + req.customerId },
+    { text: 'retrieved: ' + req.retrievedContext },
+    { text: req.question },
+  ];
+}</code></pre>
+
+<p>The marker sits on the last block built from code and configuration. Everything that comes from the request — who is asking, what was retrieved, what they typed — is downstream of it and costs the base rate, which is the correct price for something that will never be read again.</p>
+
+<p>Note what this gives up. If the retrieved context happened to be identical for two requests it would not be cached. That is deliberate: it is not stable, it merely repeats occasionally, and the write premium on it would be paid far more often than the read discount would be collected.</p>
+
+<h2>A read looks backwards for a write, and only for 20 blocks</h2>
+
+<p>A second mechanism decides whether the placed breakpoint actually hits: the read walks backwards. On each request the system hashes the prefix at the marked breakpoint and checks for a matching entry. If there is none it steps back one block at a time — at most 20 positions, counting the breakpoint itself — looking for a position where an earlier request wrote an entry. A run of consecutive tool calls or tool results counts as one position, so a step that fires six tools in parallel does not consume six of the window.</p>
+
+<p>The consequence is about timing. In a conversation that appends, turn two's breakpoint sits at block 15, the hash misses, the walk finds turn one's write at block 10 and hits, then writes a new entry at block 15. By turn three the request may be at block 35: the walk checks 35 down to 16, turn two's entry at block 15 sits one position outside the window, and there is no hit. The hit did not fail because the content changed. It failed because the most recent write was 20 blocks behind the breakpoint.</p>
+
+<p>Two things fix it. Breakpoints are cheap — up to four per request, and they add no charge by themselves — so stage one at a position the conversation will pass through before it grows past it. And for a conversation that will run long, keep a breakpoint near the start of the history rather than only at the moving tip. A cache read is a record of what you wrote, not a search for what stayed the same.</p>
+
+<p>The same reasoning applies to compaction. Summarising the middle of a transcript replaces everything after the edit with a prefix that has never existed, so the first request afterwards pays a write for the new shape. If compaction runs every four turns, a breakpoint that sits only at the tip reads the pre-compaction entry and writes the post-compaction one, which is the best available outcome; the alternative — no breakpoint near the rewritten region — is to pay full price for the whole history every time. The trade between what compaction saves and what it costs the prefix is treated in <a href="/blog/agent-context-compaction">compaction is a lossy write</a>.</p>
+
+<h2>The tools array is a cached prefix you edit by accident</h2>
+
+<p>Tool definitions sit at the top of the hierarchy, which makes them the best bytes to cache and the most expensive to change. Editing a description invalidates tools, system and messages in one movement. That is one write, not a catastrophe — unless the definition varies per request, in which case the cache is dead for every request.</p>
+
+<p>Four sources of accidental variance, in the order they appear in real codebases:</p>
+
+<ul>
+  <li><strong>A live value interpolated into a description.</strong> "Today is …", a version number, a feature-flag state, the name of the tenant's workspace. Anything not fixed at deploy time.</li>
+  <li><strong>Order.</strong> A tool registry built from an object or a map and serialised in iteration order. Two processes, two key orders, two prefixes. It is common enough that Anthropic's troubleshooting section names it: some languages randomise key order during JSON conversion, which breaks caches.</li>
+  <li><strong>A per-user subset.</strong> Ten tools filtered to the three a user's role can call, in an order that depends on the filter. Every user now has a different tools prefix and shares a cache with nobody.</li>
+  <li><strong>A rename.</strong> Changing a parameter key from <code>query</code> to <code>q</code> to satisfy a lint rule is a full invalidation for every request.</li>
+</ul>
+
+<p>There is also a provider difference that does not show in the shape of the API. On OpenAI, the top-level instructions field is not part of the cacheable prefix: it is billed at the uncached rate on every request even when it is word-for-word identical to the last one. Reusable instructions have to live in a developer message at the start of the input to be cached. Genuinely per-request instructions can stay where they are, and on current models those are appended after the input rather than before it, so a changing instruction does not disturb the prefix.</p>
+
+<p>The rule is that the tool block should be a pure function of the code at deploy time. If two invocations of the same build render different tools, the cache is already broken and no ordering change downstream will fix it.</p>
+
+<h2>Under the floor nothing is cached and nothing fails</h2>
+
+<p>Every provider sets a minimum prefix length: 512 tokens on the newest Claude models, 1,024 or 2,048 on several others and 4,096 on a few; 1,024 on GPT-5.6 and later; 2,048 on Gemini 2.5 and 4,096 on Gemini 3 and 4. A prefix under the floor is processed normally, returned normally, and never cached. There is no error, no warning, and no field that reports "too short" — the only evidence is that both cache counters come back zero.</p>
+
+<p>This bites small systems hardest, because the parts that are naturally static are the parts that are naturally short: a few hundred tokens of system prompt and a handful of tools. There are two responses, and the first is often better than it sounds. Inflate the cached region with material that genuinely earns its place — worked examples, the schema documentation the model reads once, the policy sections that set the tone — until it clears the floor. Reads cost a tenth of the base rate, so a prefix that was 600 tokens and uncacheable can be 1,200 tokens with examples and still be cheaper per call than it was. The second is to accept that the prompt is too small to cache and stop spending design time on it.</p>
+
+<p>Granularity is the other half of the floor. On earlier OpenAI models the accounted cached tokens are rounded down to a multiple of 128 and exclude the provider's hidden system content, so a prompt that sits just over the threshold in your own token count may account for less. Newer models account the boundary exactly. Do not tune a prefix to the edge of the threshold; the arithmetic is unstable across models and tokenisers.</p>
+
+<h2>The clock starts when the request starts</h2>
+
+<p>A piece of housekeeping that turns out to matter for agent workloads: the lifetime is measured from the start of the request that writes the entry, not from the end of its response. A request that streams for four minutes inside a five-minute window leaves roughly one minute for the next read to begin, and the entry is refreshed at no extra cost every time it is read. A model that thinks for a long time is also a model that shortens its own cache, which is the transport detail covered in <a href="/blog/streaming-llm-responses">streaming is a transport decision</a>.</p>
+
+<p>For a chain of agent steps that each take seconds, five minutes is generous. For the cases that are not — a step that runs a test suite, a side-agent that takes minutes, a user who takes six minutes to type a reply — the longer lifetime is the fix. It costs more to write: double the base rate for an hour on Claude, 2.5 times for twelve hours on OpenAI. From the arithmetic above, an hour-long write breaks even on the third read, which is easy to reach in a conversation and hard to reach for a one-off job.</p>
+
+<p>There is a second effect worth knowing if you run near your per-minute token limit. Anthropic's documentation lists it as a reason to cache: cache hits are not deducted against the rate limit. A substantial hit rate means the same throughput carries more of your traffic, which makes ordering a capacity question as well as a cost one — the lever described in <a href="/blog/llm-rate-limits-retry-storms">rate limits and retry storms</a>.</p>
+
+<h2>A fan-out on a cold prefix writes once per worker</h2>
+
+<p>A cache entry only becomes available after the first response starts. That one sentence explains an expensive pattern. If a workflow launches eight parallel calls with the same fresh 40,000-token prefix — subagents, a batch of evaluations, eight sections of one report — all eight arrive before any has produced a token, so all eight miss and all eight write. The prefix is billed at 1.25× eight times instead of 1.25× once plus 0.1× seven times: 10 units against 1.95.</p>
+
+<p>The fix costs one round trip. Issue the first call, wait for its first token or its completion, then release the rest. The same reasoning applies after a deploy that changes the prefix: every user's first request on the new version is a write, so the first minute after a release is the most expensive minute of the day and the one where a cold fan-out hurts most.</p>
+
+<p>Batch jobs have the same shape with a slower clock. Anthropic documents batch hits as best-effort because requests are processed concurrently and in any order, and recommends seeding the long-lived cache with one request before submitting the batch. If a batch shares a large prefix, that single seeding call is the difference between one write and a hundred.</p>
+
+<h2>A hit is also a routing outcome</h2>
+
+<p>Two requests with identical prefixes are not guaranteed to share a cache, because the cache lives somewhere. OpenAI documents its cache as machine-local and its optional cache key as a routing hint that makes requests sharing a prefix more likely to land on the same engine; the key does not pin a request to a machine and does not guarantee a hit. On the newest models the key is for separate cache accounting per customer or workspace rather than for routing at all. Anthropic isolates by organisation and workspace and matches on exact content, images included.</p>
+
+<p>The practical reading is that a hit is best-effort by contract. Replicas, eviction, load distribution and model version changes all produce misses with no error attached, and no provider promises a hit rate. Two consequences follow. Never let correctness depend on the cache: no logic that behaves differently when a prefix was cached, no assumption that a document is current because the prefix matched. And treat hit rate as a property to be measured rather than a switch to be turned on.</p>
+
+<p>The cache that does leak is the one you build. A provider prefix cache cannot cross organisations, so two customers with identical prompts do not see each other's anything. A response cache or semantic cache you operate has no such boundary unless you put one in the key: tenant, permission epoch and the version of the underlying data all belong in it. That failure — a cache keyed on the question alone that serves one user's documents to another — is covered in <a href="/blog/permission-filtered-retrieval">authorisation inside the vector query</a>, and it is a correctness bug with a cost saving attached rather than a caching problem.</p>
+
+<h2>Measure the write-to-read ratio, not the spend</h2>
+
+<p>Spend is the wrong instrument here, because it moves for reasons that have nothing to do with caching. What you want are two ratios over the usage fields: the read share, <code>cache_read / (cache_read + cache_creation + input)</code>, and the ratio of writes to reads. A healthy prompt shows a high read share and a write-to-read ratio below one. The failure in the opening paragraph shows a read share of zero and a write-to-read ratio above one, permanently.</p>
+
+<p>Tag those numbers by prompt version, feature and model, and aggregate by day. The signals become legible: a read share that collapses on the day a deploy goes out is a prompt change, not a traffic change; a write ratio that spikes when concurrency rises is a fan-out pattern; a prefix that never reads while its write cost stays steady is a breakpoint on the wrong block. An alert on writes exceeding reads for an hour on a hot path will catch the timestamp someone adds to a log line next quarter.</p>
+
+<p>Both providers now ship a diagnostic that compares two consecutive requests and reports where the prefix diverged — Anthropic as cache diagnostics, OpenAI as a prompt cache diagnostics tool alongside a dashboard. The generic version takes twenty lines and works anywhere: capture the rendered request from two consecutive calls, hash every prefix position and print the first index where the hashes differ. In practice the answer is almost always one of three things: a date, an identifier, or a tool description that picked up something dynamic.</p>
+
+<h2>Assert the prefix in a test</h2>
+
+<p>Every failure in this post is a prompt-assembly bug, which makes it testable like any other deterministic function. The prompt is a function of code and request; the cache key is a function of its first part. So build the request twice with deliberately different per-request inputs and assert the hashed prefix is identical while the tail is not. Then assert the tools render to the same bytes across two calls — the check that catches the map-ordering problem, because it fails in the same process on different invocations.</p>
+
+<pre><code>import { createHash } from 'node:crypto';
+
+function hashPrefix(blocks: Block[]): string {
+  const end = blocks.findIndex((b) =&gt; b.cacheBreakpoint === true);
+  const prefix = blocks.slice(0, end + 1).map((b) =&gt; b.text);
+  return createHash('sha256').update(prefix.join('---')).digest('hex');
+}
+
+test('the cached prefix is identical across requests', () =&gt; {
+  const a = buildRequest({ customerId: 'c-1', retrievedContext: 'policy a', question: 'why?' });
+  const b = buildRequest({ customerId: 'c-2', retrievedContext: 'policy b', question: 'how?' });
+  expect(hashPrefix(a)).toBe(hashPrefix(b));
+  expect(a.length).toBe(b.length);
+});
+
+test('tool definitions render to stable bytes', () =&gt; {
+  const rendered = JSON.stringify(sortKeys(TOOLS));
+  const digest = createHash('sha256').update(rendered).digest('hex');
+  expect(digest).toBe(EXPECTED_TOOL_DIGEST); // committed fixture, updated deliberately
+});</code></pre>
+
+<p>The second test is the more valuable of the two, because it fails on the change you did not mean to make: a helper that interpolated a date into a description, a registry that started returning tools in insertion order, a new field with a timestamp default. Updating the fixture then becomes a decision in a pull request that says "this changes every cached prefix", rather than a silent discovery in a usage dashboard three weeks later.</p>
+
+<p>Notice what is asserted: not the wording of the prompt, but the boundaries of it. Tests that pin prose fail on every copy edit and teach everyone to update them without reading. Tests that pin the line between stable and varying fail only when the line moves, which is exactly when a human should look.</p>
+
+<h2>What to do on Monday</h2>
+
+<ol>
+  <li><strong>Read the usage fields first.</strong> Total the read, write and uncached input tokens for a week, by prompt version. If reads are zero the feature is off or the breakpoint is on the wrong block, and those are different fixes.</li>
+  <li><strong>Order by lifetime.</strong> Tools, then the system prompt, then anything that changes per deploy, then per user, then per request. Mark the end of the last stable block explicitly; do not let automatic placement choose a block that carries a timestamp.</li>
+  <li><strong>Check the floor and the lifetime against your workload.</strong> A prefix under the minimum is invisible; a prefix that waits longer than five minutes between reads wants the longer lifetime, and the arithmetic says whether it pays.</li>
+  <li><strong>Prime before fanning out.</strong> One call that waits for its first token, then the parallel workers. On a cold prefix this is the difference between one write and one per worker.</li>
+  <li><strong>Commit the two tests.</strong> Prefix equality across different requests, and a digest of the rendered tool definitions. The first catches the varying breakpoint; the second catches the accidental edit.</li>
+</ol>
+
+<p>None of this requires changing the model, the wording or the output. It requires deciding which part of the request is a constant, putting the marker at the end of it, and refusing to let anything dynamic drift above that line. Teams that get it right are usually not running a cleverer prompt. They have separated the parts of the request that change from the parts that do not, and they know which side of the hash they are paying for.</p>
+
+<p>If you have a bill where caching is enabled and the read share is zero, <a href="/contact">send us the request assembly and a week of usage numbers</a> — it is an afternoon of reading the prompt builder to find the line that changes every call, and it is routine in our <a href="/services/ai-engineering">AI engineering work</a>. It reads best next to <a href="/blog/llm-cost-optimization-strategies">the wider cost model</a> this sits in, <a href="/blog/agent-context-compaction">compaction</a> for the prefix rewrites that are deliberate, <a href="/blog/structured-output-contracts">structured output contracts</a> for the response side of the same prompt, and <a href="/blog/shared-backlog-agent-claims">leases and fencing</a> for the workers that issue the next request.</p>`,
+    date: '2026-12-17',
+    author: 'WeThinkDigital Engineering',
+    readTime: '18 min read',
+    category: 'AI Engineering',
+    tags: ['prompt caching', 'LLM cost', 'prefix caching', 'KV cache', 'LLM infrastructure'],
+    metaTitle: 'Prompt Caching: Breakpoints, Prefix Order and Cache Writes',
+    metaDescription:
+      'Why prompt caching pays a write premium and never reads: cumulative prefix hashes, breakpoints on the wrong block, the 20-block lookback, minimum cacheable length, cold fan-outs and the two tests that keep the prefix stable.',
+    keywords: [
+      'prompt caching',
+      'cache_control breakpoints',
+      'prompt cache hit rate',
+      'prefix caching LLM',
+      'cache_creation_input_tokens',
+      'prompt_cache_key',
+      'LLM cost optimization',
+      'KV cache reuse',
+    ],
+  },
+
+  {
     id: '33',
     slug: 'webhook-ingestion-signatures-ordering-dedupe',
     title:

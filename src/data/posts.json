@@ -1,5 +1,11 @@
 [
   {
+    "id": "34",
+    "slug": "prompt-caching-prefix-breakpoints",
+    "title": "The Cache You Pay For and Never Read: Prompt Caching, Breakpoints and the Arithmetic of a Prefix",
+    "date": "2026-12-17"
+  },
+  {
     "id": "33",
     "slug": "webhook-ingestion-signatures-ordering-dedupe",
     "title": "The Webhook Edge: Signatures Over Bytes, Unordered Deliveries and the Events You Will Never See",
