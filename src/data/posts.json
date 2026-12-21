@@ -1,5 +1,11 @@
 [
   {
+    "id": "35",
+    "slug": "scheduled-jobs-slot-identity-dst",
+    "title": "Cron Is a Timer, Not a Promise: Missed Windows, Duplicate Fires and the Slot You Forgot to Name",
+    "date": "2026-12-21"
+  },
+  {
     "id": "34",
     "slug": "prompt-caching-prefix-breakpoints",
     "title": "The Cache You Pay For and Never Read: Prompt Caching, Breakpoints and the Arithmetic of a Prefix",

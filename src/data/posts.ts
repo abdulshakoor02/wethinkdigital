@@ -9,6 +9,264 @@ import type { BlogCategory, BlogPost, PostSummary } from '@/types/blog';
  */
 export const blogPosts: BlogPost[] = [
   {
+    id: '35',
+    slug: 'scheduled-jobs-slot-identity-dst',
+    title:
+      'Cron Is a Timer, Not a Promise: Missed Windows, Duplicate Fires and the Slot You Forgot to Name',
+    excerpt:
+      'A cron expression matches a clock; it does not queue work. Why the missing hour in March never matches and the repeated hour in October matches twice, why Kubernetes keeps only the latest missed schedule while systemd catches up once, why the lock has to be per window rather than per job, and how naming the slot turns a duplicate into a no-op.',
+    content: `<p>A nightly job summarises the previous day and posts it to a team channel. For eleven months it runs at 02:30 local. In March it skips a day, silently, because 02:30 does not exist in that time zone on that date. In October it posts twice, because 02:30 happens twice. Nothing threw. The handler ran when it was called and produced a correct report for the window it was given — the calendar moved underneath it.</p>
+
+<p>That is the easiest of the ways a scheduled job fails. The second is that the scheduler was not running: a deploy, a crash, a suspended job, a host that was off for two hours. The third is that it ran twice at the same moment, from two replicas that each had a timer. All three share a property that makes them expensive: there is no error to alert on. The job either produced nothing, produced a duplicate, or produced work for the wrong window, and every dashboard that only counts failures stays green.</p>
+
+<p>A cron expression is not a queue. It is a predicate over a clock: at each tick, does the current minute match this pattern? Everything else — whether a worker was alive, whether another worker was already running, which window the handler should operate on — is a decision the surrounding system has to make, and each one has a default that is only visible when it goes wrong. This is about those defaults: what cron and the schedulers built on it actually promise, why the clock is not a stable grid, why the unit of work should be a named slot rather than "now", what to do when a run is still going when the next one is due, and how to notice the job that never started.</p>
+
+<h2>An expression filters a clock; it does not enqueue anything</h2>
+
+<p>Every five-field cron expression is evaluated the same way. The daemon wakes on a minute boundary, compares the minute, hour, day of month, month and day of week against the current local time, and runs the command if they match. There is no record of what should have happened and no state that says a run is owed. If the daemon is not up, or the container was mid-deploy, the minute passes and nothing exists to notice. The schedule is a filter, and filters do not queue what they reject.</p>
+
+<p>That is the whole model, and it is worth holding onto because it explains why every later failure is a policy question. A missed minute is not retried. A matched minute can run twice if the clock presents it twice. What looks like a guarantee about execution is only a rule about comparison.</p>
+
+<h2>The missing hour never matches and the repeated hour matches twice</h2>
+
+<p>Cron runs against local time, and local time is not monotonic. The Linux crontab manual states the consequence plainly: non-existent times during the daylight-saving conversion never match, so jobs scheduled in the missing hour are not run; times that occur more than once during the conversion match both times, so those jobs run twice. In the example above, a daily 02:30 job in Europe/Berlin has no match on the last Sunday in March 2026, because the clock goes from 02:00 to 03:00, and two matches on the last Sunday in October, because the clock goes from 03:00 back to 02:00. Across those three days the expression produces two runs in March and four in October, and the handler has no way to tell the difference.</p>
+
+<p>Implementation detail matters here more than people expect. cronie's crond has a <code>-s</code> flag that enables special handling of offset changes, and OpenBSD's cron documents a different default again: a job that would have run in a skipped interval is run immediately, and when the clock moves backward the scheduler takes care to avoid running jobs twice, for jobs at a specific time or with hourly-or-coarser granularity. The Linux manual page documents the naive behaviour. Whichever one you inherit, you inherited it — the behaviour is not part of the five-field syntax, and it can change with a base image.</p>
+
+<p>The fix is to stop asking local time for something only UTC can give you. Temporal's schedule documentation is explicit: calendar expressions are interpreted in UTC by default, UTC has no daylight saving, and UTC is recommended because actions are not skipped, doubled or shifted. It supports an IANA time zone name when the meaning is a business-local time, and then documents exactly the behaviour above for the two transition days. That is the honest position: a schedule either means an instant, or it means a wall-clock time on a particular calendar in a particular zone, and the scheduler has to be told which.</p>
+
+<p>So make the decision per job, and write it down:</p>
+
+<ul>
+  <li><strong>An interval</strong> — every six hours, every fifteen minutes — is a duration. Anchor it to UTC; it has no business with a time zone, and it should not shift on a transition day.</li>
+  <li><strong>A wall-clock moment</strong> — "the morning report at 08:00 in the customer's time zone" — is a calendar event. Give it an IANA zone name, never a fixed offset, and decide what should happen when the local time does not exist or exists twice. Running at 03:00 instead of 02:30, or skipping, are both defensible; a silent gap nobody notices is not.</li>
+  <li><strong>A once-per-day job</strong> needs a day identity as well as an instant. The two 02:30 runs in October are two distinct UTC instants and therefore two distinct slots, so a per-slot lock will happily let both run. Keying a daily job on the local calendar date makes the second one a duplicate — if that is what you meant.</li>
+</ul>
+
+<h2>Expressions that look like schedules and are not</h2>
+
+<p>Three more properties of the syntax produce the same kind of surprise, and none of them involves time zones.</p>
+
+<p><strong>Day of month and day of week are ORed.</strong> The crontab manual explains that a job runs when the minute, hour and month fields match, and when at least one of the two day fields matches. So <code>0 2 1 * 1</code> does not mean "the first of the month if it is a Monday". It means the first of every month and every Monday — around fifty runs a year where the author intended twelve or fewer. If both conditions have to hold, compute the date in the job or use a scheduler whose calendar model says so explicitly.</p>
+
+<p><strong>Step values do not mean "every N".</strong> The same manual notes that <code>*/35</code> in the minute field does not run every thirty-five minutes; it runs twice an hour, at :00 and :35, because the step is applied within the field's period. The gaps alternate between thirty-five and twenty-five minutes. A job whose logic assumes uniform spacing — rate calculations, rolling windows — is wrong twice an hour.</p>
+
+<p><strong>Some days do not exist.</strong> <code>0 3 31 * *</code> matches seven months a year. February the 30th never matches at all, so an expression that depends on a date which never occurs produces a job that is registered, configured and never invoked — no error, no run, no evidence except the absence you are not measuring. If you mean the last day of the month, say so in a scheduler that can express it, or run daily and let the handler decide whether today is the last day.</p>
+
+<h2>The scheduler is a process, and processes stop</h2>
+
+<p>Every failure so far was inherited from the clock. This one is inherited from the fact that the thing deciding to run your job is a program on a machine, and during a deploy it is not running. The question is not whether ticks are missed; it is what the system does when the next tick finds that the previous ones never happened. Three production schedulers answer differently, which is a good sign that there is no universal answer.</p>
+
+<ul>
+  <li><strong>Kubernetes CronJob.</strong> <code>startingDeadlineSeconds</code> is the optional deadline for a Job that missed its scheduled time to start. The controller reacts on a ten-second loop and counts how many schedules were missed. If more than 100 were missed — controller down, or the CronJob suspended — it records a <code>TooManyMissedTimes</code> warning and starts a Job only for the most recent missed schedule; the earlier ones are never started. A short deadline means a late tick is simply dropped.</li>
+  <li><strong>systemd timers.</strong> <code>Persistent=false</code> by default: if the machine was off through a scheduled run, that run does not happen. <code>Persistent=true</code> stores the last trigger time on disk and triggers the service immediately when the timer activates if it would have been triggered at least once while inactive — once, not once per missed window, and still subject to <code>RandomizedDelaySec</code>. <code>AccuracySec</code> defaults to one minute, so a timer may elapse anywhere in the minute after its calendar time, and timers are coalesced with one another.</li>
+  <li><strong>Temporal schedules.</strong> A catch-up window decides how late an action may be taken: one year by default, ten seconds at the minimum. Within the window, missed actions are taken according to the overlap policy; beyond it, they are counted as missed. A backfill command exists for the times you want to run history deliberately.</li>
+</ul>
+
+<p>The defaults collide with intent in both directions. A once-a-minute health check on a CronJob whose controller was down for three hours misses 180 schedules, exceeds the hundred limit, and resumes with only the latest — fine for a health check, alarming for an invoice run. A nightly sync with a one-year catch-up window will, after a week of trouble, fire seven caught-up runs in the same minute. Whether that is right depends on the job, which is why the policy has to sit next to the job rather than in the product you happen to use.</p>
+
+<p>There are two shapes of catch-up, and most jobs want exactly one of them:</p>
+
+<ul>
+  <li><strong>All slots.</strong> Incremental work that is additive — syncing rows since the last cursor, computing a daily aggregate — where each missed window is real work for a real interval and skipping one leaves a permanent hole. Process them in order, one slot at a time, and make the handler take the window as an argument.</li>
+  <li><strong>Latest only, or none.</strong> Snapshot work that is only meaningful as of now — a report, a digest, a notification — where an older slot is stale on arrival. Seven caught-up reports is worse than one; a report for last Tuesday arriving today is usually wrong, and it is indistinguishable from the current one in a channel. Coalesce to the latest slot in the window, or skip.</li>
+</ul>
+
+<p>Whichever you choose, cap the catch-up per tick. One worker releasing seven slots into a queue is fine. One worker releasing a year of hourly windows at once is an incident with a job name on it. The mechanics in <a href="/blog/llm-rate-limits-retry-storms">rate limits and retry storms</a> apply to your own downstream as much as to a provider.</p>
+
+<h2>Name the window before you run it</h2>
+
+<p>Here is the single design decision that makes the rest tractable. The unit of work is not "the job, now". It is a pair: the job and the scheduled instant it was due for. Call it the slot. The slot is computed from the schedule and the intended fire time, never from the clock inside the handler.</p>
+
+<p>That matters because a catch-up run executes on the third at 11:00 for a slot that was due on the second at 02:00. If the handler computes its window as "the last 24 hours", it processes the wrong day — and whatever it does on the third, it will do again if the slot is retried, or it will do differently, with the same key. Deriving the window from the slot instead makes the run reproducible: the same slot always means the same interval of data, whether it runs on time, forty minutes late, or five days late as a catch-up.</p>
+
+<p>The slot is also the idempotency key. Make it part of a primary key in the table that records runs, and the database enforces the three things a scheduler cannot:</p>
+
+<pre><code>create table job_run (
+  job_name    text        not null,
+  slot        timestamptz not null,
+  attempt     int         not null default 1,
+  status      text        not null,
+  claimed_at  timestamptz not null default now(),
+  finished_at timestamptz,
+  primary key (job_name, slot)
+);
+
+insert into job_run (job_name, slot, status)
+values ($1, $2, 'running')
+on conflict (job_name, slot) do update
+  set attempt    = job_run.attempt + 1,
+      status     = 'running',
+      claimed_at = now()
+  where job_run.status = 'failed'
+     or (job_run.status = 'running'
+         and job_run.claimed_at &lt; now() - interval '45 minutes')
+returning attempt;</code></pre>
+
+<p>One statement, three outcomes. No row comes back because the slot already succeeded: the duplicate tick is a no-op. No row comes back because another worker is inside the lease: the duplicate tick is a no-op. A row comes back with an incremented attempt: either the previous attempt failed, or its lease expired. The handler then runs against a window derived from the slot.</p>
+
+<pre><code>interface JobConfig {
+  name: string;
+  intervalMinutes: number;
+  handler: (window: Window, attempt: number) =&gt; Promise&lt;void&gt;;
+}
+
+interface Window {
+  slot: Date;
+  from: Date;
+  to: Date;
+}
+
+export async function runSlot(job: JobConfig, slot: Date): Promise&lt;void&gt; {
+  const attempt = await claimSlot(job.name, slot);
+  if (attempt === null) return;
+  try {
+    await job.handler(windowEndingAt(slot, job.intervalMinutes), attempt);
+    await markSucceeded(job.name, slot);
+  } catch (error) {
+    await markFailed(job.name, slot);
+    throw error;
+  }
+}
+
+function windowEndingAt(slot: Date, intervalMinutes: number): Window {
+  return {
+    slot,
+    from: new Date(slot.getTime() - intervalMinutes * 60_000),
+    to: slot,
+  };
+}</code></pre>
+
+<p>Two details in that table are load-bearing. The slot is stored as <code>timestamptz</code> in UTC, not as a date string in local time, because a local date string cannot distinguish the two 02:30s in October and shifts meaning when a zone's rules change. And the conflict clause only reclaims a running row after a timeout: the row is a lease, not a lock held until the process exits. A worker that dies leaves the row running until the lease expires; a worker that is merely slow past the lease can be reclaiming while the original is still writing. That is the fencing problem, and the same reasoning as <a href="/blog/shared-backlog-agent-claims">leases and fencing in a shared backlog</a> applies — the side effect has to tolerate a late duplicate or carry a token that rejects it.</p>
+
+<h2>Overlap is a policy, and every option is a trade</h2>
+
+<p>Sooner or later a run takes longer than its interval. A test suite that ran in four minutes starts taking nine, and the job scheduled every five now starts while the previous one is still going. Schedulers expose this as a choice, and the defaults differ.</p>
+
+<ul>
+  <li><strong>Allow</strong> — Kubernetes' default. The second run starts alongside the first. For an idempotent read-and-summarise job this is a doubled bill; for a job that appends or sends, it is a duplicate.</li>
+  <li><strong>Forbid or Skip</strong> — Kubernetes' Forbid, Temporal's default Skip. The new run does not start. This is the choice most teams want and the one that hides the most: the slot exists in the schedule, the run does not exist in the database, and unless a skipped run is recorded somewhere, the gap is indistinguishable from a job that was never scheduled.</li>
+  <li><strong>Buffer</strong> — Temporal's BufferOne and BufferAll. One, or all, of the skipped actions are queued and start when the current one finishes. It converts a skip into latency: fine when the work is still valid late, dangerous when it fires a burst after a long run.</li>
+  <li><strong>Cancel or Replace</strong> — TerminateOther, or Kubernetes' Replace, which deletes the running job and starts a new one. The killed run leaves partial side effects, so this is only safe if the work is idempotent and resumable from the slot.</li>
+</ul>
+
+<p>The one option that is not on the list is the honest one: make the job finish inside its interval. A p95 runtime above half the interval is not a tuning problem, it is a design problem — the job's work grew with the data and the schedule did not. Give every job a deadline shorter than its interval and treat a run that exceeds it as a failure with a named outcome, so it appears in the attempt counts instead of in the overlap statistics.</p>
+
+<p>And record skips. A counter named <code>skipped_overlap</code> costs one increment, and it is the only evidence that a job has quietly stopped doing the work it was scheduled for.</p>
+
+<h2>Retries belong to the slot, not to the clock</h2>
+
+<p>A failed run and a missed run are different failures with different fixes. A missed run means nothing tried; a failed run means something tried and returned an error. Retrying a failed run is a decision about the slot — attempt two of the same window, with the same key — not a new scheduled occurrence. If a retry creates a new slot, the handler recomputes the window from a later clock and processes overlapping or different data, and the run table shows two successes where the truth is one failure and something else.</p>
+
+<p>Bound retries in count and in time. A slot gets, say, three attempts, and they must finish before the next slot is due; then the slot is dead and stays in the table as failed, where a query can find it. An unbounded retry loop on a deterministic failure — a malformed input, a permission denied, a schema that changed — produces the same error every time, floods the logs and buries the one signal that matters: this slot will never succeed until a human does something. Separate the two error classes before writing the loop. Transient errors (timeouts, connection resets, a provider 429) are retryable and should back off; deterministic errors should fail once and page.</p>
+
+<p>None of that makes a side effect safe on its own. The row says the slot is running; the effect is an email, a pull request, a charge, an outbound call. If the process dies between the effect and the success marker, the next attempt repeats the effect. This is why the effect needs its own key: an idempotency key passed to the provider where it supports one, a unique constraint on recipient and slot in your own outbox table, or a completion marker written in the same transaction as the write it describes. The general shape — transactional outbox, idempotency keys and compensation when the effect cannot be undone — is the subject of <a href="/blog/durable-agent-workflows-retries-compensation">durable agent workflows</a>, and it is what turns "at least once" into a duplicate you can detect rather than one a customer discovers.</p>
+
+<h2>The job that never started has no error</h2>
+
+<p>Every failure mode above is an absence, and absence is not an event. The job that never fired logs nothing, emits no failure metric and triggers no alert rule about failures. The only way to see it is to assert the presence of success: a row per slot, a query that finds slots with no successful run, and an alert when the gap exceeds two intervals.</p>
+
+<pre><code>select j.job_name, j.interval_minutes, max(r.slot) as last_slot
+from job_registry j
+left join job_run r
+  on r.job_name = j.job_name
+ and r.status = 'succeeded'
+group by j.job_name, j.interval_minutes
+having max(r.slot) is null
+    or max(r.slot) &lt; now() - (j.interval_minutes * 2) * interval '1 minute';</code></pre>
+
+<p>Two things about that query are worth copying. It starts from a registry of jobs, not from the run table, so a job that has never run — a typo in an expression, a time zone that put it eight hours from where the author expected, a deploy that dropped the registration — appears as null instead of disappearing. And it asks about slots rather than attempts, so a job that fails every minute still shows a gap; failures are a separate query.</p>
+
+<p>Then apply the rule to the watchdog itself, because a monitor that shares a failure domain with the thing it monitors is an assumption. If the process running the check is also the process running the jobs, a dead host produces silence from both. Either run the check somewhere else or invert it: have the scheduler send a heartbeat to an external endpoint that alerts when the heartbeat stops. That is the classic dead-man's switch, and it is the only design that reports a total outage instead of waiting to be asked.</p>
+
+<p>The numbers to keep per job are small: last successful slot, slots behind (the catch-up lag), attempts per slot, p95 duration as a share of the interval, skipped-overlap count, and the ratio of succeeded slots to scheduled slots over a day. Scheduled comes from the calendar function, not from the run table — that is the only way the denominator includes what never happened.</p>
+
+<h2>Test the calendar in a table</h2>
+
+<p>The schedule logic is a pure function — (expression, time zone, start, end) to instants — and pure functions get table tests. The interesting rows are not the ordinary days; they are the transitions. Freeze the zone, enumerate a window that contains a transition, and assert the count and the instants.</p>
+
+<pre><code>test('02:30 in Europe/Berlin is skipped on the spring-forward day', () =&gt; {
+  const runs = occurrencesBetween(
+    '30 2 * * *',
+    'Europe/Berlin',
+    new Date('2026-03-28T00:00:00Z'),
+    new Date('2026-03-31T00:00:00Z'),
+  );
+  expect(runs).toHaveLength(2);
+});
+
+test('02:30 in Europe/Berlin happens twice on the fall-back day', () =&gt; {
+  const runs = occurrencesBetween(
+    '30 2 * * *',
+    'Europe/Berlin',
+    new Date('2026-10-24T00:00:00Z'),
+    new Date('2026-10-27T00:00:00Z'),
+  );
+  expect(runs).toHaveLength(4);
+  const fallBackDay = runs.filter((slot) =&gt; slot.getUTCDate() === 25);
+  expect(fallBackDay).toHaveLength(2);
+});</code></pre>
+
+<p>Those two assertions are the behaviour, written down. The first window holds the 28th and the 30th; the 29th has no 02:30. The second holds the 24th, two instants on the 25th, and the 26th. If your scheduler is supposed to collapse the duplicate — a once-per-day job with a local day identity — this is the test that proves the day key did it.</p>
+
+<p>Three more tests catch the rest of it. A month of a daily expression produces exactly the number of days in that month, and February of a leap year produces one more. A duplicate invocation of the same slot — call the runner twice with the same instant — produces exactly one side effect, asserted against the run table rather than a log line. And a catch-up test asserts the window: give the runner a slot from last Tuesday during an outage and check that the handler received Tuesday's range, not today's. Freezing the clock for these is the same discipline as <a href="/blog/flaky-end-to-end-tests">deterministic tests</a>, applied to the scheduler instead of the browser: the failure you are trying to reproduce happens twice a year and never on the day you run the suite.</p>
+
+<h2>The schedule is a contract you have to write down</h2>
+
+<p>Every scheduling decision has a default, and the defaults across the common schedulers differ enough that "it is scheduled" says very little. This is the table to fill in per job, because each row has a failure attached.</p>
+
+<table>
+  <thead>
+    <tr><th>Decision</th><th>What you get if you do not decide</th><th>Failure it produces</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Time zone for the expression</td><td>Host or scheduler local time</td><td>A skipped run and a doubled run on the two transition days</td></tr>
+    <tr><td>Window identity</td><td>The clock inside the handler</td><td>A retry processes a different interval under the same key</td></tr>
+    <tr><td>Catch-up</td><td>Kubernetes: latest missed only; systemd: none unless Persistent; Temporal: a one-year window</td><td>A silent gap, or a burst of stale runs</td></tr>
+    <tr><td>Overlap</td><td>Kubernetes: Allow; Temporal: Skip</td><td>Duplicate side effects, or skipped slots nobody counts</td></tr>
+    <tr><td>Retry limit</td><td>An unbounded loop</td><td>The same deterministic error every minute, burying the alert</td></tr>
+    <tr><td>Side-effect key</td><td>None</td><td>A crash between the write and the completion marker repeats the effect</td></tr>
+    <tr><td>Alert on absence</td><td>None</td><td>The job never fired and no rule looked</td></tr>
+  </tbody>
+</table>
+
+<p>The rows are ordered by how cheaply they can be decided, and the first four are configuration, not code. The last three need a table, a constraint and a query — a day of work for a system that runs unattended for years.</p>
+
+<h2>What to do on Monday</h2>
+
+<ol>
+  <li><strong>Write the four policies down for every job.</strong> Zone, overlap, catch-up, max attempts. If the scheduler does not let you configure one, that is the gap to close in your own table.</li>
+  <li><strong>Move the slot into the key.</strong> Primary key on (job, slot), one statement to claim, window derived from the slot. This is the change that turns every duplicate path into a no-op.</li>
+  <li><strong>Add the absence query.</strong> Registry-driven, slot-based, alerted at two intervals, running outside the thing it watches.</li>
+  <li><strong>Announce the transition days in a test, not a calendar entry.</strong> The test runs on the pull request that changes the schedule, which is when the mistake is introduced.</li>
+  <li><strong>Cap catch-up.</strong> All slots for additive syncs, latest for anything a human reads, and a per-tick limit either way.</li>
+</ol>
+
+<p>None of this is exotic infrastructure. It is a table, a constraint, a calendar function with tests, and a query that looks for slots that should exist. What it buys is a schedule you can trust enough to forget, which is what scheduling was supposed to mean in the first place. The failures described here all have the same shape — something did not happen and nothing said so — and they are the ones that cost weeks, because the first symptom is a customer asking why they did not receive yesterday's report.</p>
+
+<p>If you are scheduling agent work — nightly triage runs, weekly re-indexing, digests assembled by a model — the schedule is where reliability starts, before the model is called. We build these on top of <a href="/services/ai-automation">agentic automation</a> and the <a href="/products/agents">Agents platform</a>; if you have a job with a silent gap, <a href="/contact">send us the schedule and the run table</a> and the first thing we will look for is the slot.</p>`,
+    date: '2026-12-21',
+    author: 'WeThinkDigital Engineering',
+    readTime: '18 min read',
+    category: 'AI Automation',
+    tags: ['scheduled jobs', 'cron', 'idempotency', 'distributed systems', 'agent automation'],
+    metaTitle: 'Scheduled Jobs: Missed Windows, DST and Duplicate Runs',
+    metaDescription:
+      'Why a scheduled job fails with no error: DST gaps and doubled hours, missed ticks, catch-up and overlap policies, and slot-keyed idempotency plus the tests that pin the calendar.',
+    keywords: [
+      'scheduled jobs',
+      'cron expression',
+      'idempotency key',
+      'daylight saving time cron',
+      'distributed scheduler',
+      'missed cron runs',
+      'cron overlap policy',
+      'Temporal schedules',
+      'Kubernetes CronJob',
+    ],
+  },
+
+  {
     id: '34',
     slug: 'prompt-caching-prefix-breakpoints',
     title:
