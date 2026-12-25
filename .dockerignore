@@ -1,0 +1,34 @@
+# Build context for the production Dockerfile.
+# Keep build output, local installs and repo metadata out of the image so they
+# cannot shadow what `next build` generates inside the builder stage.
+node_modules
+.next
+out
+build
+coverage
+.git
+.github
+.gitignore
+.gitattributes
+
+# docker / editor / agent tooling
+Dockerfile
+.dockerignore
+Dockerfile.*
+.vercel
+.claude
+.commandcode
+.roomodes
+
+# local env + logs + misc
+.env*
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+.DS_Store
+*.pem
+*.tsbuildinfo
+next-env.d.ts
+dsh-plugins
